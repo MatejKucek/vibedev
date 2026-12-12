@@ -36,6 +36,15 @@ public sealed class WorkspaceTests
         Assert.Contains(System.IO.Path.Combine(temp.Path, "a", "child"), result.Repositories);
     }
     [Fact]
+    public void CorruptWorkspaceIsBackedUpAndRethrown()
+    {
+        using var temp = new TempDirectory(); var store = new WorkspaceStore(temp.Path);
+        var file = System.IO.Path.Combine(temp.Path, "workspace.json");
+        System.IO.File.WriteAllText(file, "{ not json");
+        Assert.ThrowsAny<System.Text.Json.JsonException>(() => store.Load());
+        Assert.Equal("{ not json", System.IO.File.ReadAllText(file + ".bad"));
+    }
+    [Fact]
     public void WorkspaceRoundTripsProjectsPanelsAndFiles()
     {
         using var temp = new TempDirectory(); var store = new WorkspaceStore(temp.Path);

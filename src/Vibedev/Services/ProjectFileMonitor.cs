@@ -19,7 +19,7 @@ internal sealed class ProjectFileMonitor : IDisposable
         this.dispatcher = dispatcher; this.refresh = refresh;
         timer = new(TimeSpan.FromMilliseconds(450), DispatcherPriority.Background, async (_, _) => await RefreshAsync(), dispatcher);
         timer.Stop();
-        watcher = new(directory) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size };
+        watcher = new(directory) { IncludeSubdirectories = true, InternalBufferSize = 64 * 1024, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size };
         watcher.Changed += Changed; watcher.Created += Changed; watcher.Deleted += Changed;
         watcher.Renamed += (_, e) => { Record(e.OldFullPath, 3); Record(e.FullPath, 1); };
         watcher.Error += (_, e) => { error("File watcher: " + e.GetException().Message); Schedule(); };
@@ -32,7 +32,9 @@ internal sealed class ProjectFileMonitor : IDisposable
     private void Record(string path, int kind)
     {
         var relative = Path.GetRelativePath(watcher.Path, path);
-        if (relative.Split(Path.DirectorySeparatorChar).Contains(".git", StringComparer.OrdinalIgnoreCase) && Path.GetFileName(path) is not "index" and not "HEAD" || Path.GetFileName(relative).Contains(".vibedev-", StringComparison.Ordinal)) return;
+        var segments = relative.Split(Path.DirectorySeparatorChar);
+        if (segments.Any(s => s.Equals("bin", StringComparison.OrdinalIgnoreCase) || s.Equals("obj", StringComparison.OrdinalIgnoreCase) || s.Equals("node_modules", StringComparison.OrdinalIgnoreCase) || s.Equals(".vs", StringComparison.OrdinalIgnoreCase))) return;
+        if (segments.Contains(".git", StringComparer.OrdinalIgnoreCase) && Path.GetFileName(path) is not "index" and not "HEAD" || Path.GetFileName(relative).Contains(".vibedev-", StringComparison.Ordinal)) return;
         changes.AddOrUpdate(path, kind, (_, previous) => previous == 1 && kind == 2 ? 1 : kind); Schedule();
     }
     private void Schedule()

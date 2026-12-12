@@ -45,6 +45,7 @@ public sealed class ProjectView : UserControl, IDisposable
     internal ProjectFileTree FileTree => tree;
     internal ProjectSearchView Search => search;
     internal ProjectGitView GitView => gitView;
+    internal TasksPanel TasksPanel => tasksPanel;
     internal EditorLanguageFeatures? LanguageFeatures(EditorTab editor) => language.Features(editor);
 
     public ProjectView(MainWindow main, ProjectState project)
@@ -56,7 +57,7 @@ public sealed class ProjectView : UserControl, IDisposable
         search = new(this);
         gitView = new(main, this);
         tasksView = new(project.Entry.Path, OpenFileAsync, RefreshTasks);
-        tasksPanel = new(project.Entry.Path, OpenFileAsync) { CloseRequested = () => SetTasksVisible(false) };        tabs.Style = (Style)Application.Current.FindResource(typeof(TabControl));
+        tasksPanel = new(project.Entry.Path, OpenFileAsync) { CloseRequested = () => SetTasksVisible(false), RunRequested = command => main.RunInTerminalAsync(Project, command) };        tabs.Style = (Style)Application.Current.FindResource(typeof(TabControl));
         var root = new Grid(); root.RowDefinitions.Add(new() { Height = GridLength.Auto }); root.RowDefinitions.Add(new() { Height = GridLength.Auto }); root.RowDefinitions.Add(new());
         var header = new Grid(); header.ColumnDefinitions.Add(new()); header.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         var identity = new Grid { VerticalAlignment = VerticalAlignment.Center, Margin = new(0, 0, 12, 0) };
@@ -124,6 +125,7 @@ public sealed class ProjectView : UserControl, IDisposable
         LoadLaunches(); RefreshTree(); RefreshState();
         try { monitor = new(Project.Entry.Path, Dispatcher, RefreshFilesAsync, text => main.Log($"[{Project.Entry.Name}] {text}")); }
         catch (Exception ex) { main.Log($"[{Project.Entry.Name}] Live file updates unavailable: {ex.Message}"); }
+        if (monitor is null) tasksPanel.PollForChanges();
     }
     internal void SetActive(bool active)
     {
@@ -148,10 +150,13 @@ public sealed class ProjectView : UserControl, IDisposable
     public void RefreshState()
     {
         run.IsEnabled = launches.Items.Count > 0 && main.RunningProject is null;
+        tasksPanel.SetRunAvailable(main.RunningProject != Project);
         gitView.RefreshStatus();
         if (navigation.SelectedIndex == GitTab) _ = gitView.RefreshAsync();
     }
-    public void RefreshTree() { tree.Refresh(); RefreshTasks(); }
+    /// <summary>Explicit refresh (button, pull, panel creation): also drops the cached quick-open listing.</summary>
+    public void RefreshTree() { ProjectSearch.InvalidateFiles(Project.Entry.Path); ReloadTree(); }
+    private void ReloadTree() { tree.Refresh(); RefreshTasks(); }
     internal void SetTasksVisible(bool visible)
     {
         if (visible == TasksVisible) return;
@@ -172,6 +177,8 @@ public sealed class ProjectView : UserControl, IDisposable
     public void ShowSearch(bool filenames = false) { navigation.SelectedIndex = 2; search.FocusSearch(filenames); }
     internal async Task ShowFileFinderAsync()
     {
+        // Without a watcher nothing invalidates the cached listing, so list afresh.
+        if (monitor is null) ProjectSearch.InvalidateFiles(Project.Entry.Path);
         var dialog = new FileFinderDialog(Window.GetWindow(this)!, Project.Entry.Path);
         if (dialog.ShowDialog() == true && dialog.SelectedPath is { } relative) await OpenFileAsync(Path.GetFullPath(relative, Project.Entry.Path));
     }
@@ -199,8 +206,8 @@ public sealed class ProjectView : UserControl, IDisposable
                 var image = tabs.Items.OfType<ImageTab>().FirstOrDefault(t => t.FilePath.Equals(path, StringComparison.OrdinalIgnoreCase));
                 if (image is null)
                 {
-                    image = new ImageTab(path, t => { tabs.Items.Remove(t); placeholder.Visibility = tabs.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed; });
-                    tabs.Items.Add(image); placeholder.Visibility = Visibility.Collapsed;
+                    image = new ImageTab(path, t => { tabs.Items.Remove(t); placeholder.Visibility = tabs.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed; main.ScheduleWorkspaceSave(); });
+                    tabs.Items.Add(image); placeholder.Visibility = Visibility.Collapsed; main.ScheduleWorkspaceSave();
                 }
                 tabs.SelectedItem = image; tree.Reveal(path); return;
             }
@@ -210,8 +217,8 @@ public sealed class ProjectView : UserControl, IDisposable
             existing = Editors.FirstOrDefault(e => e.FilePath.Equals(file.Path, StringComparison.OrdinalIgnoreCase));
             if (existing is not null) { tabs.SelectedItem = existing; return; }
             if (disposed) return;
-            var tab = new EditorTab(file, async t => { if (await t.CanCloseAsync()) { t.Dispose(); language.Detach(t); tabs.Items.Remove(t); placeholder.Visibility = tabs.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed; main.OnEditorChanged(this); } }, () => main.OnEditorChanged(this), Project.Entry.Path, OpenFileAsync);
-            tabs.Items.Add(tab); tabs.SelectedItem = tab; placeholder.Visibility = Visibility.Collapsed;
+            var tab = new EditorTab(file, async t => { if (await t.CanCloseAsync()) { t.Dispose(); language.Detach(t); tabs.Items.Remove(t); placeholder.Visibility = tabs.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed; main.OnEditorChanged(this); main.ScheduleWorkspaceSave(); } }, () => main.OnEditorChanged(this), Project.Entry.Path, OpenFileAsync);
+            tabs.Items.Add(tab); tabs.SelectedItem = tab; placeholder.Visibility = Visibility.Collapsed; main.ScheduleWorkspaceSave();
             tree.Reveal(path);
             await language.AttachAsync(tab);
         }
@@ -223,7 +230,10 @@ public sealed class ProjectView : UserControl, IDisposable
     private async Task RefreshFilesAsync(IReadOnlyDictionary<string, int> changes)
     {
         if (disposed) return;
-        RefreshTree();
+        // Creates, deletes and renames (kinds 1 and 3) change the quick-open listing; content changes (kind 2) do not.
+        // An empty batch follows a watcher overflow or a failed refresh, when the kinds are unknown.
+        if (changes.Count == 0 || changes.Values.Any(kind => kind != 2)) ProjectSearch.InvalidateFiles(Project.Entry.Path);
+        ReloadTree();
         if (changes.Keys.Any(path => Path.GetFileName(path).Equals("launch.json", StringComparison.OrdinalIgnoreCase))) LoadLaunches();
         IOException? retry = null;
         foreach (var editor in Editors.ToArray())
@@ -242,7 +252,7 @@ public sealed class ProjectView : UserControl, IDisposable
         }
         if (navigation.SelectedIndex == GitTab) await gitView.RefreshAsync();
         await language.FilesChangedAsync(changes);
-        main.ScheduleGitRefresh();
+        main.ScheduleGitRefresh(Project);
         if (retry is not null) throw retry;
     }
     internal async Task ShowDiffAsync(GitFileChange file, bool staged)
@@ -252,8 +262,8 @@ public sealed class ProjectView : UserControl, IDisposable
         if (disposed) return;
         var existing = tabs.Items.OfType<GitDiffTab>().FirstOrDefault(t => t.Key == key);
         if (existing is not null) { existing.Editor.Text = text; tabs.SelectedItem = existing; return; }
-        var diff = new GitDiffTab(key, Path.GetFileName(file.Path), staged ? "staged" : null, text, file, staged, t => { tabs.Items.Remove(t); placeholder.Visibility = tabs.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed; });
-        tabs.Items.Add(diff); tabs.SelectedItem = diff; placeholder.Visibility = Visibility.Collapsed;
+        var diff = new GitDiffTab(key, Path.GetFileName(file.Path), staged ? "staged" : null, text, file, staged, t => { tabs.Items.Remove(t); placeholder.Visibility = tabs.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed; main.ScheduleWorkspaceSave(); });
+        tabs.Items.Add(diff); tabs.SelectedItem = diff; placeholder.Visibility = Visibility.Collapsed; main.ScheduleWorkspaceSave();
     }
     internal async Task ShowCommitDiffAsync(GitCommit commit, GitCommitFile file, CancellationToken cancellation = default)
     {
@@ -264,8 +274,8 @@ public sealed class ProjectView : UserControl, IDisposable
         if (disposed) return;
         existing = tabs.Items.OfType<GitDiffTab>().FirstOrDefault(t => t.Key == key);
         if (existing is not null) { tabs.SelectedItem = existing; return; }
-        var diff = new GitDiffTab(key, Path.GetFileName(file.Path), commit.ShortHash, text, null, false, t => { tabs.Items.Remove(t); placeholder.Visibility = tabs.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed; });
-        tabs.Items.Add(diff); tabs.SelectedItem = diff; placeholder.Visibility = Visibility.Collapsed;
+        var diff = new GitDiffTab(key, Path.GetFileName(file.Path), commit.ShortHash, text, null, false, t => { tabs.Items.Remove(t); placeholder.Visibility = tabs.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed; main.ScheduleWorkspaceSave(); });
+        tabs.Items.Add(diff); tabs.SelectedItem = diff; placeholder.Visibility = Visibility.Collapsed; main.ScheduleWorkspaceSave();
     }
     internal async Task RefreshSelectedDiffAsync(IReadOnlyList<GitFileChange> files)
     {

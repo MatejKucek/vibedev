@@ -21,18 +21,24 @@ public sealed class TerminalControl : UserControl, IDisposable
     private CancellationTokenSource? running;
     private string directory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private string outputDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    private readonly string owner;
     private bool ready, disposed, hasSession;
     private int columns = 120, rows = 24;
     public bool IsRunning => running is not null;
     public bool IsReady => ready;
     public string CurrentDirectory => outputDirectory;
+    /// <summary>Last text sent through StateChanged, for the terminal label when this terminal is brought into view.</summary>
+    public string State { get; private set; }
     public event Action<string>? StateChanged;
     public event Action<string>? Log;
     public event Action<string, string>? TaskOutput;
     public event Action<BuildLocation>? LocationActivated;
 
-    public TerminalControl()
+    /// <summary>A terminal whose shell starts in <paramref name="startDirectory"/>; <paramref name="name"/> labels it (null = the shared fallback).</summary>
+    public TerminalControl(string? startDirectory = null, string? name = null)
     {
+        owner = name ?? "shared"; State = "PowerShell · " + owner;
+        if (startDirectory is not null && Directory.Exists(startDirectory)) directory = outputDirectory = startDirectory;
         Content = web;
         outputTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(35), DispatcherPriority.Background, (_, _) => Flush(), Dispatcher);
         Loaded += async (_, _) =>
@@ -98,8 +104,17 @@ public sealed class TerminalControl : UserControl, IDisposable
             Write($"\r\n[Shell exited: {code}. Starting a new shell.]\r\n");
             StartShell();
         });
-        try { shell.Start(new("powershell.exe", ["-NoLogo", "-NoProfile", "-NoExit"], directory), columns, rows); StateChanged?.Invoke("PowerShell · shared"); }
+        try { shell.Start(new("powershell.exe", ["-NoLogo", "-NoProfile", "-NoExit"], directory), columns, rows); SetState("PowerShell · " + owner); }
         catch (Exception ex) { shell.Dispose(); Log?.Invoke("Shell failed: " + ex.Message); }
+    }
+    private void SetState(string text) { State = text; StateChanged?.Invoke(text); }
+
+    /// <summary>Types <paramref name="text"/> followed by Enter into the interactive shell, waiting for the terminal to start. False while a project run occupies it.</summary>
+    public async Task<bool> SendLineAsync(string text)
+    {
+        if (!ready) await initialized.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        if (disposed || IsRunning || session is null) return false;
+        session.Write(text + "\r"); return true;
     }
 
     public async Task RunAsync(string name, LaunchPlan plan)
@@ -110,7 +125,7 @@ public sealed class TerminalControl : UserControl, IDisposable
         running = cancellation;
         directory = plan.Command.WorkingDirectory;
         outputDirectory = directory;
-        StateChanged?.Invoke(name + " · running");
+        SetState(name + " · running");
         ArchiveScreen();
         session?.Dispose(); session = null;
         try

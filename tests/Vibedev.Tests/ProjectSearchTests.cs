@@ -66,4 +66,22 @@ public sealed class FuzzyMatchTests
         using var temp = new TempDirectory(); temp.File("src/A.cs", "x"); temp.File("bin/B.cs", "x");
         Assert.Equal(["src" + Path.DirectorySeparatorChar + "A.cs"], await ProjectSearch.ListFilesAsync(temp.Path));
     }
+    [Fact]
+    public async Task ListFilesIsCachedPerRootUntilInvalidated()
+    {
+        using var temp = new TempDirectory(); temp.File("A.cs", "x");
+        Assert.Equal(["A.cs"], await ProjectSearch.ListFilesAsync(temp.Path));
+        temp.File("B.cs", "x");
+        Assert.Equal(["A.cs"], await ProjectSearch.ListFilesAsync(temp.Path.ToUpperInvariant() + Path.DirectorySeparatorChar));
+        ProjectSearch.InvalidateFiles(temp.Path.ToLowerInvariant());
+        Assert.Equal(["A.cs", "B.cs"], await ProjectSearch.ListFilesAsync(temp.Path));
+    }
+    [Fact]
+    public async Task FailedListingIsNotCached()
+    {
+        using var temp = new TempDirectory(); var later = Path.Combine(temp.Path, "later");
+        await Assert.ThrowsAsync<DirectoryNotFoundException>(() => ProjectSearch.ListFilesAsync(later));
+        temp.File("later/C.cs", "x");
+        Assert.Equal(["C.cs"], await ProjectSearch.ListFilesAsync(later));
+    }
 }

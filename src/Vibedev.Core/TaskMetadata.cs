@@ -35,6 +35,23 @@ public sealed record TaskMetadata(string Model, string Effort)
         return match.Success ? (match.Groups[1].Success ? match.Groups[1] : match.Groups[2].Success ? match.Groups[2] : match.Groups[3]).Value.Trim() : "";
     }
 
+    /// <summary>
+    /// The shell line that runs a task in Claude Code: <c>claude [--model M] [--effort E] "/task N"</c>.
+    /// A flag is included only when its value is set and matches <c>^[\w.\-\[\]]+$</c>, because the line is typed into a shell.
+    /// PowerShell's special characters in the quoted task (from an unnumbered file name) are backtick-escaped.
+    /// </summary>
+    public static string ClaudeCommand(string taskCommand, string model, string effort)
+    {
+        static bool Safe(string value) => System.Text.RegularExpressions.Regex.IsMatch(value, @"^[\w.\-\[\]]+\z");
+        var command = new System.Text.StringBuilder("claude");
+        if (Safe(model)) command.Append(" --model ").Append(model);
+        if (Safe(effort)) command.Append(" --effort ").Append(effort);
+        command.Append(" \"");
+        // PowerShell also treats typographic double quotes as quotes.
+        foreach (var c in taskCommand) { if (c is '`' or '"' or '$' or '“' or '”' or '„') command.Append('`'); command.Append(c); }
+        return command.Append('"').ToString();
+    }
+
     public static TaskMetadata Read(string path)
     {
         try

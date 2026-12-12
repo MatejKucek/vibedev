@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace Vibedev.Core;
 
-/// <summary>A stdio LSP session. Each project panel owns its server and unsaved document versions.</summary>
+/// <summary>A stdio LSP session for one project folder; the app shares it between panels of that project (CSharpServerSession).</summary>
 public sealed class LanguageServerClient : IDisposable
 {
     private readonly Process process;

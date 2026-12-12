@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 namespace Vibedev.Core;
 
 public enum ProjectSearchMode { Both, Contents, FileNames }
@@ -13,6 +15,7 @@ public static class ProjectSearch
 {
     public const int ResultLimit = 500;
     private static readonly HashSet<string> Excluded = new(StringComparer.OrdinalIgnoreCase) { ".git", ".vs", "bin", "obj", "node_modules" };
+    private static readonly ConcurrentDictionary<string, Task<IReadOnlyList<string>>> FileLists = new(StringComparer.OrdinalIgnoreCase);
 
     public static Task<ProjectSearchResult> FindAsync(string root, string query, ProjectSearchMode mode = ProjectSearchMode.Both,
         IReadOnlyDictionary<string, string>? buffers = null, CancellationToken cancellation = default)
@@ -24,11 +27,11 @@ public static class ProjectSearch
             root = Path.GetFullPath(root);
             if (!Directory.Exists(root)) throw new DirectoryNotFoundException(root);
             var files = await CandidatesAsync(root, warnings, cancellation);
-            var searched = 0;
+            var searched = 0; var linkedFolders = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             foreach (var path in files)
             {
                 cancellation.ThrowIfCancellationRequested();
-                if (!File.Exists(path) || LinkedPath(root, path)) continue;
+                if (!File.Exists(path) || LinkedPath(root, path, linkedFolders)) continue;
                 var relative = Path.GetRelativePath(root, path);
                 if (relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Any(Excluded.Contains)) continue;
                 searched++;
@@ -68,16 +71,26 @@ public static class ProjectSearch
             return new(hits, searched, false, warnings);
         }, cancellation);
 
-    /// <summary>Project files as relative paths, skipping excluded folders and directory links.</summary>
-    public static Task<IReadOnlyList<string>> ListFilesAsync(string root, CancellationToken cancellation = default)
-        => Task.Run<IReadOnlyList<string>>(async () =>
-        {
-            root = Path.GetFullPath(root);
-            if (!Directory.Exists(root)) throw new DirectoryNotFoundException(root);
-            var files = await CandidatesAsync(root, [], cancellation);
-            return files.Where(p => File.Exists(p) && !LinkedPath(root, p)).Select(p => Path.GetRelativePath(root, p))
-                .Where(r => !r.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Any(Excluded.Contains)).ToArray();
-        }, cancellation);
+    /// <summary>Project files as relative paths, skipping excluded folders and directory links.
+    /// Cached per root (case-insensitive) until <see cref="InvalidateFiles"/>; a failed listing is not cached.</summary>
+    public static async Task<IReadOnlyList<string>> ListFilesAsync(string root, CancellationToken cancellation = default)
+    {
+        root = CacheKey(root);
+        var listing = FileLists.GetOrAdd(root, static key => Task.Run(() => ListUncachedAsync(key)));
+        try { return await listing.WaitAsync(cancellation); }
+        catch when (listing.IsFaulted || listing.IsCanceled) { FileLists.TryRemove(new(root, listing)); throw; }
+    }
+    /// <summary>Drops the cached <see cref="ListFilesAsync"/> result for a root whose files were created, deleted or renamed.</summary>
+    public static void InvalidateFiles(string root) => FileLists.TryRemove(CacheKey(root), out _);
+    private static string CacheKey(string root) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+    private static async Task<IReadOnlyList<string>> ListUncachedAsync(string root)
+    {
+        if (!Directory.Exists(root)) throw new DirectoryNotFoundException(root);
+        var files = await CandidatesAsync(root, [], CancellationToken.None);
+        var linkedFolders = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        return files.Where(p => File.Exists(p) && !LinkedPath(root, p, linkedFolders)).Select(p => Path.GetRelativePath(root, p))
+            .Where(r => !r.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Any(Excluded.Contains)).ToArray();
+    }
 
     private static async Task<IReadOnlyList<string>> CandidatesAsync(string root, List<string> warnings, CancellationToken cancellation)
     {
@@ -106,14 +119,23 @@ public static class ProjectSearch
     }
     private static bool Inside(string root, string path) => Path.GetRelativePath(root, path) is var relative
         && !Path.IsPathRooted(relative) && relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
-    private static bool LinkedPath(string root, string path)
+    /// <summary>True when the path or a folder between it and root is a link (or unreadable). Folder results are memoized in
+    /// <paramref name="linkedFolders"/> so one listing checks each folder once, not once per file.</summary>
+    private static bool LinkedPath(string root, string path, Dictionary<string, bool> linkedFolders)
     {
-        try
-        {
-            for (var current = path; !string.Equals(current, root, StringComparison.OrdinalIgnoreCase); current = Path.GetDirectoryName(current)!)
-                if (string.IsNullOrEmpty(current) || (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return true;
-            return false;
-        }
+        if (string.Equals(path, root, StringComparison.OrdinalIgnoreCase)) return false;
+        try { if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return true; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
+        return LinkedFolder(root, Path.GetDirectoryName(path), linkedFolders);
+    }
+    private static bool LinkedFolder(string root, string? folder, Dictionary<string, bool> linkedFolders)
+    {
+        if (string.IsNullOrEmpty(folder)) return true;
+        if (string.Equals(folder, root, StringComparison.OrdinalIgnoreCase)) return false;
+        if (linkedFolders.TryGetValue(folder, out var known)) return known;
+        bool linked;
+        try { linked = (File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0 || LinkedFolder(root, Path.GetDirectoryName(folder), linkedFolders); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { linked = true; }
+        return linkedFolders[folder] = linked;
     }
 }

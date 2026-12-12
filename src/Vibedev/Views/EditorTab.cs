@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -33,7 +34,12 @@ public sealed class EditorTab : TabItem, IDisposable
     public event Action? Saved;
     private static readonly HashSet<string> DarkDefinitions = [];
     public string FilePath => file.Path;
-    public bool IsDirty => editor.Text != file.Text;
+    private long changeCount, checkedCount = -1;
+    private bool dirty;
+    private bool loading, caseSensitive, useRegex;
+    private readonly Button caseButton, regexButton;
+    // Exact comparison, done at most once per edit: callers ask several times per keystroke.
+    public bool IsDirty { get { if (checkedCount != changeCount) { dirty = editor.Document.TextLength != file.Text.Length || editor.Text != file.Text; checkedCount = changeCount; } return dirty; } }
     public TextEditor Editor => editor;
     internal MarkdownPreview? Markdown => markdown;
     internal bool IsPreviewVisible => markdown?.Visibility == Visibility.Visible;
@@ -55,6 +61,7 @@ public sealed class EditorTab : TabItem, IDisposable
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             SyntaxHighlighting = Highlight(file.Path)
         };
+        checkedCount = -1;
         EditorGutter.Apply(editor);
         editor.Options.ConvertTabsToSpaces = true; editor.Options.IndentationSize = 4; editor.Options.EnableEmailHyperlinks = false; editor.Options.EnableHyperlinks = false;
         editor.TextArea.SelectionBrush = Ui.Brush("#55416F"); editor.TextArea.Caret.CaretBrush = Ui.Brush("#A78BFA");
@@ -62,9 +69,10 @@ public sealed class EditorTab : TabItem, IDisposable
         autosave.Tick += async (_, _) => { autosave.Stop(); await SaveAsync(true); };
         editor.TextChanged += (_, _) =>
         {
+            changeCount++; if (loading) return;
             title.Text = Path.GetFileName(file.Path) + (IsDirty ? " ●" : ""); changed();
             autosave.Stop(); if (!disposed && !autosavePaused && IsDirty) autosave.Start();
-            markdown?.Update(editor.Text);
+            if (IsPreviewVisible) markdown!.Update(editor.Text);
         };
         editor.TextArea.Caret.PositionChanged += (_, _) => UpdateLocation();
         var layout = new Grid(); layout.RowDefinitions.Add(new() { Height = GridLength.Auto }); layout.RowDefinitions.Add(new() { Height = GridLength.Auto }); layout.RowDefinitions.Add(new()); layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
@@ -96,10 +104,23 @@ public sealed class EditorTab : TabItem, IDisposable
             ShowMarkdownPreview(true);
         }
         var tools = new WrapPanel { Margin = new(6) };
-        tools.Children.Add(find); tools.Children.Add(Ui.Button("Next", FindNext)); tools.Children.Add(replace);
-        tools.Children.Add(Ui.Button("Replace", ReplaceOne)); tools.Children.Add(Ui.Button("All", ReplaceAll)); tools.Children.Add(Ui.Button("×", () => { search!.Visibility = Visibility.Collapsed; editor.Focus(); })); tools.Children.Add(searchStatus);
+        caseButton = Ui.Button("Aa", () => { caseSensitive = !caseSensitive; StyleToggle(caseButton!, caseSensitive); UpdateSearchStatus(); });
+        regexButton = Ui.Button(".*", () => { useRegex = !useRegex; StyleToggle(regexButton!, useRegex); UpdateSearchStatus(); });
+        caseButton.ToolTip = "Match case"; regexButton.ToolTip = "Regular expression"; StyleToggle(caseButton, false); StyleToggle(regexButton, false);
+        tools.Children.Add(find); tools.Children.Add(Ui.Button("Prev", () => FindNext(false))); tools.Children.Add(Ui.Button("Next", () => FindNext(true))); tools.Children.Add(caseButton); tools.Children.Add(regexButton); tools.Children.Add(replace);
+        tools.Children.Add(Ui.Button("Replace", ReplaceOne)); tools.Children.Add(Ui.Button("All", ReplaceAll)); tools.Children.Add(Ui.Button("×", CloseSearch)); tools.Children.Add(searchStatus);
         search = new Border { Child = tools, Background = Ui.Brush("#24242A"), Visibility = Visibility.Collapsed };
-        find.KeyDown += (_, e) => { if (e.Key == Key.Enter) { FindNext(); e.Handled = true; } if (e.Key == Key.Escape) search.Visibility = Visibility.Collapsed; };
+        find.TextChanged += (_, _) => UpdateSearchStatus();
+        find.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter) { FindNext((Keyboard.Modifiers & ModifierKeys.Shift) == 0); e.Handled = true; }
+            else if (e.Key == Key.Escape) { CloseSearch(); e.Handled = true; }
+        };
+        replace.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter) { ReplaceOne(); e.Handled = true; }
+            else if (e.Key == Key.Escape) { CloseSearch(); e.Handled = true; }
+        };
         Grid.SetRow(search, 1); layout.Children.Add(search); Grid.SetRow(editing, 2); layout.Children.Add(editing);
         var footer = new Border { Background = Ui.Brush("#202024"), Padding = new(12, 5, 12, 5), Child = location }; Grid.SetRow(footer, 3); layout.Children.Add(footer);
         Content = layout; UpdateLocation();
@@ -119,26 +140,53 @@ public sealed class EditorTab : TabItem, IDisposable
         if (preview) { if (search is not null) search.Visibility = Visibility.Collapsed; markdown.Update(editor.Text); }
         else editor.Focus();
     }
-    private void FindNext()
+    private static void StyleToggle(Button b, bool on) { b.Background = Ui.Brush(on ? "#343044" : "#2A2A30"); b.BorderBrush = Ui.Brush(on ? "#A78BFA" : "#3C3C44"); }
+    private void CloseSearch() { search.Visibility = Visibility.Collapsed; editor.Focus(); }
+    // Builds the matcher from the find box and toggles; reports problems in searchStatus. Zero-length matches are ignored.
+    private bool Scan(out Regex? rx, out string text, out List<Match> hits)
     {
-        if (find.Text.Length == 0) return;
-        var start = Math.Min(editor.SelectionStart + editor.SelectionLength, editor.Text.Length);
-        var index = editor.Text.IndexOf(find.Text, start, StringComparison.OrdinalIgnoreCase);
-        if (index < 0) index = editor.Text.IndexOf(find.Text, StringComparison.OrdinalIgnoreCase);
-        if (index < 0) { searchStatus.Text = "No matches"; return; }
-        editor.Select(index, find.Text.Length); editor.ScrollToLine(editor.Document.GetLineByOffset(index).LineNumber); searchStatus.Text = "";
+        rx = null; text = ""; hits = [];
+        if (find.Text.Length == 0) { searchStatus.Text = ""; return false; }
+        try { rx = new Regex(useRegex ? find.Text : Regex.Escape(find.Text), (caseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase) | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)); }
+        catch (ArgumentException) { searchStatus.Text = "Invalid pattern"; return false; }
+        text = editor.Text;
+        try { for (var m = rx.Match(text); m.Success; m = m.NextMatch()) if (m.Length > 0) hits.Add(m); }
+        catch (RegexMatchTimeoutException) { searchStatus.Text = "Pattern too slow"; return false; }
+        return true;
     }
+    private void ShowCount(List<Match> hits)
+    {
+        if (hits.Count == 0) { searchStatus.Text = "No matches"; return; }
+        var current = hits.FindIndex(m => m.Index == editor.SelectionStart && m.Length == editor.SelectionLength);
+        searchStatus.Text = current >= 0 ? $"{current + 1} of {hits.Count}" : $"{hits.Count} matches";
+    }
+    private void UpdateSearchStatus() { if (Scan(out _, out _, out var hits)) ShowCount(hits); }
+    private void FindNext(bool forward = true)
+    {
+        if (!Scan(out _, out _, out var hits)) return;
+        if (hits.Count == 0) { searchStatus.Text = "No matches"; return; }
+        Match hit;
+        if (forward) { var end = editor.SelectionStart + editor.SelectionLength; hit = hits.FirstOrDefault(m => m.Index >= end) ?? hits[0]; }
+        else { var start = editor.SelectionStart; hit = hits.LastOrDefault(m => m.Index < start) ?? hits[^1]; }
+        editor.Select(hit.Index, hit.Length); editor.ScrollToLine(editor.Document.GetLineByOffset(hit.Index).LineNumber);
+        searchStatus.Text = $"{hits.IndexOf(hit) + 1} of {hits.Count}";
+    }
+    private string Expand(Match m) => useRegex ? m.Result(replace.Text) : replace.Text;
     private void ReplaceOne()
     {
-        if (find.Text.Length == 0) return;
-        if (!editor.SelectedText.Equals(find.Text, StringComparison.OrdinalIgnoreCase)) { FindNext(); return; }
-        editor.Document.Replace(editor.SelectionStart, editor.SelectionLength, replace.Text); FindNext();
+        if (!Scan(out _, out _, out var hits)) return;
+        var hit = hits.FirstOrDefault(m => m.Index == editor.SelectionStart && m.Length == editor.SelectionLength);
+        if (hit is null) { FindNext(true); return; }
+        editor.Document.Replace(hit.Index, hit.Length, Expand(hit)); FindNext(true);
     }
     private void ReplaceAll()
     {
-        if (find.Text.Length == 0) return;
-        var text = editor.Text.Replace(find.Text, replace.Text, StringComparison.OrdinalIgnoreCase);
-        editor.Document.Replace(0, editor.Document.TextLength, text); searchStatus.Text = "Replaced all";
+        if (!Scan(out var rx, out var text, out var hits)) return;
+        if (hits.Count == 0) { searchStatus.Text = "No matches"; return; }
+        string result;
+        try { result = rx!.Replace(text, m => m.Length == 0 ? "" : Expand(m)); }
+        catch (RegexMatchTimeoutException) { searchStatus.Text = "Pattern too slow"; return; }
+        editor.Document.Replace(0, editor.Document.TextLength, result); searchStatus.Text = $"Replaced {hits.Count}";
     }
     public Task<bool> SaveAsync() => SaveAsync(false);
     private async Task<bool> SaveAsync(bool automatic)
@@ -150,7 +198,7 @@ public sealed class EditorTab : TabItem, IDisposable
             if (disposed) return !IsDirty;
             if (automatic && autosavePaused) return !IsDirty;
             if (!IsDirty) { if (!automatic) ResumeAutosave("Autosave on"); return true; }
-            var snapshot = editor.Text;
+            var snapshot = editor.Text; var generation = changeCount;
             saving = true;
             try
             {
@@ -169,6 +217,7 @@ public sealed class EditorTab : TabItem, IDisposable
                 return false;
             }
             finally { saving = false; }
+            checkedCount = -1;
             ResumeAutosave(automatic ? "Autosaved" : "Saved");
             title.Text = Path.GetFileName(file.Path) + (IsDirty ? " ●" : ""); changed(); Saved?.Invoke();
             if (!disposed && IsDirty) { autosave.Stop(); autosave.Start(); }
@@ -199,17 +248,18 @@ public sealed class EditorTab : TabItem, IDisposable
     public async Task RefreshFromDiskAsync()
     {
         if (disposed || saving || IsDirty || !File.Exists(FilePath)) return;
-        var originalText = editor.Text;
+        var generation = changeCount;
         var updated = await TextFile.OpenAsync(FilePath);
-        if (disposed || saving || IsDirty || editor.Text != originalText) return;
-        file = updated;
+        if (disposed || saving || IsDirty || changeCount != generation) return;
+        file = updated; checkedCount = -1;
         ResumeAutosave("Autosave on");
         if (editor.Text != updated.Text)
         {
             var offset = editor.CaretOffset;
-            editor.Text = updated.Text;
-            editor.CaretOffset = Math.Min(offset, editor.Text.Length);
-            editor.Document.UndoStack.ClearAll();
+            loading = true;
+            try { editor.Text = updated.Text; editor.CaretOffset = Math.Min(offset, editor.Document.TextLength); editor.Document.UndoStack.ClearAll(); checkedCount = -1; }
+            finally { loading = false; }
+            if (IsPreviewVisible) markdown!.Update(updated.Text);
             title.Text = Path.GetFileName(FilePath); changed();
         }
     }
@@ -217,8 +267,8 @@ public sealed class EditorTab : TabItem, IDisposable
     {
         if (MarkdownPreviewRenderer.Supports(path)) return MarkdownHighlighting.Definition;
         var extension = Path.GetExtension(path).ToLowerInvariant();
-        var definition = HighlightingManager.Instance.GetDefinitionByExtension(extension)
-            ?? HighlightingManager.Instance.GetDefinition(extension is ".json" or ".jsonc" ? "JavaScript" : extension is ".csproj" or ".props" or ".targets" or ".xaml" ? "XML" : "C#");
+        var fallback = extension is ".json" or ".jsonc" ? "JavaScript" : extension is ".csproj" or ".props" or ".targets" or ".xaml" ? "XML" : extension == ".cs" ? "C#" : null;
+        var definition = HighlightingManager.Instance.GetDefinitionByExtension(extension) ?? (fallback is null ? null : HighlightingManager.Instance.GetDefinition(fallback));
         if (definition is null || !DarkDefinitions.Add(definition.Name)) return definition;
         foreach (var color in definition.NamedHighlightingColors)
         {

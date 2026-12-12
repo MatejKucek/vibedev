@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -6,16 +7,17 @@ using Vibedev.Core;
 
 namespace Vibedev.Views;
 
-/// <summary>Quick-open popup: fuzzy filename search with Up/Down navigation, Enter to open and a *.cs filter.</summary>
+/// <summary>Quick-open popup: fuzzy filename search with Up/Down navigation, Enter to open and a filter by the project's common file types.</summary>
 public sealed class FileFinderDialog : Window
 {
-    private const int MaxResults = 100;
-    private static readonly (string Label, string? Extension)[] Filters = [("All files", null), ("*.cs", ".cs")];
+    private const int MaxResults = 100, MaxFilters = 8;
+    private (string Label, string? Extension)[] filters = [("All files", null)];
     private readonly TextBox query = new() { Tag = "Find file…  (e.g. fipl → FilePlanner)", Margin = new(0, 0, 8, 0) };
-    private readonly ComboBox filter = new() { ItemsSource = Filters.Select(f => f.Label).ToArray(), SelectedIndex = 0, MinWidth = 100, ToolTip = "Limit results to a file type" };
+    private readonly ComboBox filter = new() { ItemsSource = new[] { "All files" }, SelectedIndex = 0, MinWidth = 100, ToolTip = "Limit results to a file type" };
     private readonly ListBox results = new() { MaxHeight = 360, Margin = new(0, 8, 0, 0), HorizontalContentAlignment = HorizontalAlignment.Stretch };
     private readonly TextBlock summary = Ui.Text("Loading files…", 11, "#9898A6");
     private IReadOnlyList<string> files = [];
+    private int? requestedFilter;
 
     public string? SelectedPath { get; private set; }
     internal IReadOnlyList<string> DisplayedPaths => results.Items.OfType<string>().ToArray();
@@ -39,9 +41,22 @@ public sealed class FileFinderDialog : Window
         Loaded += async (_, _) =>
         {
             query.Focus();
-            try { files = await ProjectSearch.ListFilesAsync(root); } catch (Exception ex) { summary.Text = "Cannot list files: " + ex.Message; return; }
-            Refresh();
+            IReadOnlyList<string> listed;
+            try { listed = await ProjectSearch.ListFilesAsync(root); } catch (Exception ex) { summary.Text = "Cannot list files: " + ex.Message; return; }
+            // Filters first: Refresh ignores selection changes until files is set, so the list is ranked once.
+            filters = FiltersFor(listed);
+            filter.ItemsSource = filters.Select(f => f.Label).ToArray(); filter.SelectedIndex = Math.Clamp(requestedFilter ?? 0, 0, filters.Length - 1);
+            files = listed; Refresh();
         };
+    }
+
+    /// <summary>"All files", then the most common extensions by file count (up to 8); *.cs comes second whenever C# files exist.</summary>
+    internal static (string Label, string? Extension)[] FiltersFor(IEnumerable<string> paths)
+    {
+        var extensions = paths.Select(p => Path.GetExtension(p).ToLowerInvariant()).Where(e => e.Length > 1).GroupBy(e => e)
+            .OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal).Select(g => g.Key).ToList();
+        if (extensions.Remove(".cs")) extensions.Insert(0, ".cs");
+        return [("All files", null), .. extensions.Take(MaxFilters).Select(e => ("*" + e, (string?)e))];
     }
 
     private static DataTemplate Template()
@@ -54,14 +69,15 @@ public sealed class FileFinderDialog : Window
         template.VisualTree = row; return template;
     }
 
-    internal void SetFilter(int index) => filter.SelectedIndex = index;
+    /// <summary>Selects a filter; before the file list has loaded, the choice is applied once the filters exist.</summary>
+    internal void SetFilter(int index) { requestedFilter = index; if (index < filter.Items.Count) filter.SelectedIndex = index; }
     internal void SetQuery(string text) => query.Text = text;
     internal void ConfirmForTest() => Confirm();
 
     private void Refresh()
     {
         if (files.Count == 0) return;
-        var extension = Filters[Math.Max(0, filter.SelectedIndex)].Extension;
+        var extension = filters[Math.Clamp(filter.SelectedIndex, 0, filters.Length - 1)].Extension;
         var candidates = extension is null ? files : files.Where(f => f.EndsWith(extension, StringComparison.OrdinalIgnoreCase));
         var ranked = query.Text.Trim().Length == 0 ? candidates.Take(MaxResults).ToArray() : FuzzyMatch.Rank(candidates, query.Text, MaxResults);
         results.ItemsSource = ranked;

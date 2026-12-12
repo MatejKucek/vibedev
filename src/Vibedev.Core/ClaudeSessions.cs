@@ -79,15 +79,24 @@ public sealed class ClaudeSessionReader(string? directory = null, Func<int, stri
 public static class ClaudeProjectMatcher
 {
     public static IReadOnlyList<ClaudeSession> Match(string projectPath, IEnumerable<ClaudeSession> sessions)
+        => MatchAll([projectPath], sessions as IReadOnlyList<ClaudeSession> ?? sessions.ToArray())[projectPath];
+
+    public static IReadOnlyDictionary<string, IReadOnlyList<ClaudeSession>> MatchAll(IEnumerable<string> projectPaths, IReadOnlyList<ClaudeSession> sessions)
     {
-        var project = Normalize(projectPath); var projectGit = CommonGitDirectory(project);
-        return sessions.Where(session =>
+        var resolved = sessions.Select(session => { var cwd = Normalize(session.Cwd); return (session, cwd, git: CommonGitDirectory(cwd)); }).ToArray();
+        var result = new Dictionary<string, IReadOnlyList<ClaudeSession>>(StringComparer.Ordinal);
+        foreach (var projectPath in projectPaths)
         {
-            var cwd = Normalize(session.Cwd); var sessionGit = CommonGitDirectory(cwd);
-            if (projectGit is not null && sessionGit is not null) return projectGit.Equals(sessionGit, StringComparison.OrdinalIgnoreCase);
+            if (result.ContainsKey(projectPath)) continue;
+            var project = Normalize(projectPath); var projectGit = CommonGitDirectory(project);
             var prefix = Path.EndsInDirectorySeparator(project) ? project : project + Path.DirectorySeparatorChar;
-            return cwd.Equals(project, StringComparison.OrdinalIgnoreCase) || cwd.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
-        }).ToArray();
+            result[projectPath] = resolved.Where(s =>
+            {
+                if (projectGit is not null && s.git is not null) return projectGit.Equals(s.git, StringComparison.OrdinalIgnoreCase);
+                return s.cwd.Equals(project, StringComparison.OrdinalIgnoreCase) || s.cwd.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+            }).Select(s => s.session).ToArray();
+        }
+        return result;
     }
 
     private static string Normalize(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));

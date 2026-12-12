@@ -16,25 +16,26 @@ namespace Vibedev.Services;
 internal sealed class EditorLanguageFeatures : IDisposable, IBackgroundRenderer
 {
     private readonly EditorTab tab;
+    private readonly LanguageDocument document;
     private readonly LanguageServerClient server;
     private readonly Func<BuildLocation, Task> navigate;
     private readonly Action<string> log;
     private readonly ToolTip tooltip = new() { MaxWidth = 650 };
     private CompletionWindow? completion;
     private JsonElement[] diagnostics = [];
-    private int version = 1, hoverGeneration;
+    // version counts this buffer's edits (stale-result checks); sentVersion is the shared document version matching its text.
+    private int version = 1, sentVersion, hoverGeneration;
     private bool disposed, opened;
-    private Task sync = Task.CompletedTask;
     private TextEditor Editor => tab.Editor;
     public KnownLayer Layer => KnownLayer.Selection;
     internal IReadOnlyList<JsonElement> Diagnostics => diagnostics;
     internal CompletionWindow? Completion => completion;
     internal Task CompletionApplied { get; private set; } = Task.CompletedTask;
 
-    public EditorLanguageFeatures(EditorTab tab, LanguageServerClient server, Func<BuildLocation, Task> navigate, Action<string> log)
+    public EditorLanguageFeatures(EditorTab tab, LanguageDocument document, Func<BuildLocation, Task> navigate, Action<string> log)
     {
-        this.tab = tab; this.server = server; this.navigate = navigate; this.log = log;
-        server.Notification += OnNotification;
+        this.tab = tab; this.document = document; server = document.Server; this.navigate = navigate; this.log = log;
+        document.Diagnostics += OnDiagnostics;
         Editor.TextChanged += TextChanged;
         Editor.PreviewKeyDown += KeyDown;
         Editor.TextArea.TextEntered += TextEntered;
@@ -47,28 +48,31 @@ internal sealed class EditorLanguageFeatures : IDisposable, IBackgroundRenderer
     public async Task OpenAsync()
     {
         // Queue didOpen before any didChange; UI edits may happen while the write awaits.
-        sync = server.OpenAsync(tab.FilePath, Editor.Text, version);
+        sentVersion = document.Open(Editor.Text);
         opened = true;
-        await sync;
-        if (!disposed) tab.SetLanguageStatus("C# ready · Ctrl+Space completion · F12 definition");
+        await document.Sync;
+        if (disposed) return;
+        tab.SetLanguageStatus("C# ready · Ctrl+Space completion · F12 definition");
+        // Another panel may already have this file open with the same text; its diagnostics apply here too.
+        if (document.LastDiagnostics is { } published) OnDiagnostics(published);
     }
     private async void TextChanged(object? sender, EventArgs e)
     {
         if (!opened || disposed) return;
         version++; hoverGeneration++; tooltip.IsOpen = false;
         diagnostics = []; Editor.TextArea.TextView.InvalidateLayer(Layer);
-        var text = Editor.Text; var nextVersion = version;
-        sync = ChangeAfterAsync(sync, text, nextVersion);
-        try { await sync; } catch (Exception ex) { if (!disposed) log("C# sync: " + ex.Message); }
+        sentVersion = document.Change(Editor.Text);
+        try { await document.Sync; } catch (Exception ex) { if (!disposed) log("C# sync: " + ex.Message); }
     }
-    private async Task ChangeAfterAsync(Task previous, string text, int nextVersion)
+    /// <summary>Waits for queued notifications, first re-sending this buffer if another buffer of the same file wrote different text since.</summary>
+    private Task SyncedAsync()
     {
-        await previous;
-        if (!disposed) await server.ChangeAsync(tab.FilePath, text, nextVersion);
+        if (opened && !disposed && sentVersion != document.Version) { var text = Editor.Text; sentVersion = document.Holds(text) ? document.Version : document.Change(text); }
+        return document.Sync;
     }
     private async void Saved()
     {
-        try { await sync; if (!disposed) await server.SaveAsync(tab.FilePath); }
+        try { await document.Sync; if (!disposed) await server.SaveAsync(document.Path); }
         catch (Exception ex) { if (!disposed) log("C# save: " + ex.Message); }
     }
     private async void KeyDown(object sender, KeyEventArgs e)
@@ -83,8 +87,8 @@ internal sealed class EditorLanguageFeatures : IDisposable, IBackgroundRenderer
     }
     internal async Task<JsonElement> RequestAtCaretAsync(string method)
     {
-        await sync;
-        return await server.AtAsync(method, tab.FilePath, Editor.TextArea.Caret.Line - 1, Editor.TextArea.Caret.Column - 1);
+        await SyncedAsync();
+        return await server.AtAsync(method, document.Path, Editor.TextArea.Caret.Line - 1, Editor.TextArea.Caret.Column - 1);
     }
     internal async Task ShowCompletionAsync()
     {
@@ -152,8 +156,8 @@ internal sealed class EditorLanguageFeatures : IDisposable, IBackgroundRenderer
         if (diagnostic.ValueKind == JsonValueKind.Object) { ShowTooltip(diagnostic.GetProperty("message").GetString()!); return; }
         try
         {
-            await sync;
-            var result = await server.AtAsync("textDocument/hover", tab.FilePath, position.Value.Line - 1, position.Value.Column - 1);
+            await SyncedAsync();
+            var result = await server.AtAsync("textDocument/hover", document.Path, position.Value.Line - 1, position.Value.Column - 1);
             if (disposed || generation != hoverGeneration || requestedVersion != version || result.ValueKind != JsonValueKind.Object || !result.TryGetProperty("contents", out var contents)) return;
             var text = Documentation(contents);
             if (text.Length > 0) ShowTooltip(text);
@@ -162,18 +166,17 @@ internal sealed class EditorLanguageFeatures : IDisposable, IBackgroundRenderer
     }
     private void ShowTooltip(string text) { tooltip.Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap }; tooltip.PlacementTarget = Editor; tooltip.IsOpen = true; }
     private void HoverStopped(object sender, MouseEventArgs e) { hoverGeneration++; tooltip.IsOpen = false; }
-    private void OnNotification(string method, JsonElement parameters)
+    /// <summary>publishDiagnostics for this file, already on the UI thread. Diagnostics apply only to the text they were computed for:
+    /// a versioned report must match this buffer's version, an unversioned one needs this buffer to hold the server's latest text.</summary>
+    private void OnDiagnostics(JsonElement parameters)
     {
-        if (method != "textDocument/publishDiagnostics" || parameters.GetProperty("uri").GetString() != LanguageServerClient.FileUri(tab.FilePath)) return;
-        Editor.Dispatcher.BeginInvoke(() =>
-        {
-            if (disposed || parameters.TryGetProperty("version", out var diagnosticVersion) && diagnosticVersion.ValueKind == JsonValueKind.Number && diagnosticVersion.GetInt32() != version) return;
-            diagnostics = parameters.GetProperty("diagnostics").EnumerateArray().Select(d => d.Clone()).ToArray();
-            var errors = diagnostics.Count(d => !d.TryGetProperty("severity", out var s) || s.GetInt32() == 1);
-            var warnings = diagnostics.Count(d => d.TryGetProperty("severity", out var s) && s.GetInt32() == 2);
-            tab.SetLanguageStatus($"C# · {errors} errors, {warnings} warnings · Ctrl+Space · F12");
-            Editor.TextArea.TextView.InvalidateLayer(Layer);
-        });
+        var target = parameters.TryGetProperty("version", out var diagnosticVersion) && diagnosticVersion.ValueKind == JsonValueKind.Number ? diagnosticVersion.GetInt32() : document.Version;
+        if (disposed || target != sentVersion) return;
+        diagnostics = parameters.GetProperty("diagnostics").EnumerateArray().Select(d => d.Clone()).ToArray();
+        var errors = diagnostics.Count(d => !d.TryGetProperty("severity", out var s) || s.GetInt32() == 1);
+        var warnings = diagnostics.Count(d => d.TryGetProperty("severity", out var s) && s.GetInt32() == 2);
+        tab.SetLanguageStatus($"C# · {errors} errors, {warnings} warnings · Ctrl+Space · F12");
+        Editor.TextArea.TextView.InvalidateLayer(Layer);
     }
     private bool InRange(JsonElement range, int offset) => offset >= Offset(Editor.Document, range.GetProperty("start")) && offset <= Offset(Editor.Document, range.GetProperty("end"));
     internal static int Offset(TextDocument document, JsonElement position)
@@ -205,15 +208,14 @@ internal sealed class EditorLanguageFeatures : IDisposable, IBackgroundRenderer
     {
         if (disposed) return; disposed = true;
         completion?.Close(); tooltip.IsOpen = false;
-        server.Notification -= OnNotification;
+        document.Diagnostics -= OnDiagnostics;
         Editor.TextChanged -= TextChanged; Editor.PreviewKeyDown -= KeyDown;
         Editor.TextArea.TextEntered -= TextEntered; Editor.TextArea.TextEntering -= TextEntering;
         Editor.MouseHover -= Hover; Editor.MouseHoverStopped -= HoverStopped;
         tab.Saved -= Saved; Editor.TextArea.TextView.BackgroundRenderers.Remove(this);
         Editor.TextArea.TextView.InvalidateLayer(Layer);
-        _ = CloseAsync();
+        if (opened) document.Close();
     }
-    private async Task CloseAsync() { try { await sync; if (opened) await server.CloseAsync(tab.FilePath); } catch (Exception) { } }
 
     private sealed class LspCompletion : ICompletionData
     {

@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -65,10 +66,34 @@ internal static partial class Program
         Directory.CreateDirectory(directory); await File.WriteAllTextAsync(alpha, "# Existing task\n");
         using var another = new ProjectView(window, window.Projects[0]);
         Check(another.TaskCount.Text == "1 task", "Existing open task files are counted when a panel is constructed");
-        var terminal = window.TerminalHost.Children.OfType<TerminalControl>().Single();
+        var terminal = window.VisibleTerminal!;
+        Check(terminal == window.TerminalOf(window.Projects[0]), "The bottom panel shows the active project's own terminal");
         await WaitUntilAsync(() => terminal.IsReady, "The terminal initializes during task navigation");
         await WaitUntilAsync(() => list.Items.Count == 1, "The task list updates after recreating tasks/open");
         await CaptureAsync(window, "project-tasks.png");
+
+        // Tasks panel: a run button per row types the claude command into the project's terminal.
+        var metaTask = Path.Combine(directory, "8-meta.md");
+        await File.WriteAllTextAsync(metaTask, "---\nmodel: opus\neffort: xhigh\n---\n# Task with model and effort\n");
+        var panel = view.TasksPanel; if (!view.TasksVisible) view.SetTasksVisible(true);
+        await WaitUntilAsync(() => panel.List.Items.OfType<ListBoxItem>().Any(i => i.Tag as string == metaTask), "The tasks panel lists a task with model and effort frontmatter");
+        var metaRow = (Grid)panel.List.Items.OfType<ListBoxItem>().Single(i => i.Tag as string == metaTask).Content;
+        var runButton = metaRow.Children.OfType<Button>().Single(b => b.Tag is "run");
+        Check(runButton.Content as string == "run" && runButton.IsEnabled && runButton.ToolTip as string == "claude --model opus --effort xhigh \"/task 8\"",
+            "The run button's tooltip shows the exact claude command with --model and --effort");
+        Check(metaRow.Children.OfType<Button>().Any(b => b.Content as string == "copy") && Grid.GetColumn(runButton) != Grid.GetColumn(metaRow.Children.OfType<Button>().Single(b => b.Content as string == "copy")),
+            "The copy button stays, in its own column beside run");
+        Check(await window.RunInTerminalAsync(window.Projects[0], "Write-Output ('vibedev' + '-typed')"), "A command can be typed into the project's interactive shell");
+        var typed = false;
+        for (var i = 0; i < 100 && !typed; i++)
+        {
+            await Task.Delay(100);
+            var screen = await terminal.EvaluateAsync("(()=>{const b=terminal.buffer.active;let s='';for(let y=0;y<b.length;y++)s+=b.getLine(y).translateToString(true)+'\\n';return s;})()");
+            typed = JsonSerializer.Deserialize<string>(screen)!.Split('\n').Any(line => line.Trim() == "vibedev-typed");
+        }
+        Check(typed && window.VisibleTerminal == terminal, "The typed command runs in the project's shell, followed by Enter");
+        window.UpdateLayout(); await Task.Delay(300);
+        await CaptureAsync(window, "review-tasks.png");
         File.WriteAllLines(Path.Combine(OutputDirectory, "tasks-results.txt"), Results);
         window.Close();
     }

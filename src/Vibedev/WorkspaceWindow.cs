@@ -28,18 +28,30 @@ public partial class MainWindow : Window
     private readonly WorkspaceState state;
     private readonly GitService git = new();
     private readonly DashboardView dashboard;
-    private readonly TerminalControl terminal;
+    // One terminal per project, created the first time it is shown or used; the fallback serves when no project is active.
+    private readonly Dictionary<ProjectState, TerminalControl> terminals = [];
+    private TerminalControl? fallbackTerminal, visibleTerminal;
+    private ProjectState? terminalProject;
     private readonly Dictionary<string, ProjectView> views = [];
     private readonly HashSet<LayoutDocument> allowedClose = [];
     private readonly HashSet<LayoutDocument> replacing = [];
-    private readonly Dictionary<ProjectState, TextBlock> sidebarTaskCounts = [];
-    private readonly Dictionary<ProjectState, System.Windows.Shapes.Ellipse> sidebarIndicators = [];
+    private readonly List<SidebarRow> sidebarRows = [];
     private readonly List<(int Offset, string Directory)> outputContexts = [];
+    private int outputLength;
     private readonly DispatcherTimer refreshTimer;
     private readonly DispatcherTimer fileStatusTimer;
     private readonly DispatcherTimer claudeTimer;
+    private readonly DispatcherTimer workspaceSaveTimer;
+    private readonly DispatcherTimer fetchTimer;
     private readonly ClaudeSessionReader claudeSessions;
-    private bool readingClaude;
+    private readonly HashSet<ProjectState> pendingGitRefresh = [];
+    private readonly HashSet<ProjectState> fetchFailed = [];
+    private bool fetching;
+    private readonly Dictionary<ProjectState, (GitStatus? Git, bool Busy, bool Failed, string Activity)> viewStates = [];
+    private ProjectState? viewRunningProject;
+    private ListBoxItem? sidebarDrag;
+    private readonly string baseTitle;
+    private bool readingClaude, pendingGitRefreshAll, refreshingAll, sidebarRebuildPending, restoringSession, savingLayout;
     private bool closing, checkingClose, listing, refreshing, pulling, loaded;
     private ProjectFocusMode? focusMode;
     private LayoutDocument? focusedDocument;
@@ -57,12 +69,15 @@ public partial class MainWindow : Window
     internal bool IsPulling => pulling;
     internal GitService Git => git;
     internal DashboardView Dashboard => dashboard;
+    /// <summary>The terminal shown in the bottom Terminal tab: the active project's, or the shared fallback.</summary>
+    internal TerminalControl? VisibleTerminal => visibleTerminal;
+    internal TerminalControl? TerminalOf(ProjectState project) => terminals.GetValueOrDefault(project);
 
     public MainWindow() : this(null) { }
     public MainWindow(string? stateDirectory, ClaudeSessionReader? claudeSessions = null)
     {
         this.claudeSessions = claudeSessions ?? new();
-        InitializeComponent();
+        InitializeComponent(); baseTitle = Title;
         store = new(stateDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Vibedev"));
         try { state = store.Load(); }
         catch (Exception ex) { state = new(); Log("Could not read saved workspace: " + ex.Message); }
@@ -71,10 +86,8 @@ public partial class MainWindow : Window
         SetProjectSidebarVisible(state.ProjectSidebarVisible);
         SetTerminalVisible(state.TerminalVisible);
         foreach (var entry in state.Projects.DistinctBy(p => p.Id)) Projects.Add(new(entry));
-        dashboard = new(this); DashboardHost.Child = dashboard; DashboardHost.ContextMenu = dashboard.ContextMenu; terminal = new(); TerminalHost.Children.Add(terminal);
-        terminal.Log += Log;
-        terminal.TaskOutput += (line, directory) => LogAt(line, directory);
-        terminal.LocationActivated += async location => await OpenLocationAsync(location);
+        dashboard = new(this); DashboardHost.Child = dashboard; DashboardHost.ContextMenu = dashboard.ContextMenu;
+        BottomTabs.SelectionChanged += (_, e) => { if (ReferenceEquals(e.Source, BottomTabs) && BottomTabs.SelectedIndex == 0) ShowTerminal(terminalProject); };
         OperationOutput.PreviewMouseLeftButtonDown += async (_, e) =>
         {
             if (e.ClickCount != 2 && Keyboard.Modifiers != ModifierKeys.Control) return;
@@ -86,7 +99,6 @@ public partial class MainWindow : Window
             e.Handled = true; await OpenLocationAsync(location);
         };
         OperationOutput.ToolTip = "Ctrl+click or double-click a build error to open its file and line";
-        terminal.StateChanged += text => { TerminalLabel.Text = text; StopButton.IsEnabled = terminal.IsRunning; Redraw(); };
         Dock.Theme = new Vs2013DarkTheme();
         var tabMenu = new ContextMenu { Style = (Style)FindResource("ProjectContextMenu") };
         tabMenu.Opened += (_, _) =>
@@ -96,7 +108,7 @@ public partial class MainWindow : Window
             PopulateProjectMenu(tabMenu, document);
         };
         Dock.DocumentContextMenu = tabMenu;
-        Dock.LayoutChanged += (_, _) => { ExitFocusMode(); ConfigureProjectPanes(); };
+        Dock.LayoutChanged += (_, _) => { ExitFocusMode(); ConfigureProjectPanes(); ScheduleWorkspaceSave(); };
         InitializeLayout();
         Dock.DocumentClosing += async (_, e) =>
         {
@@ -108,23 +120,27 @@ public partial class MainWindow : Window
         Dock.DocumentClosed += (_, e) =>
         {
             if (e.Document.ContentId is { } id && views.Remove(id, out var view)) view.Dispose();
-            if (!closing) { dashboard.Refresh(); UpdateSidebarActiveProject(); }
+            if (!closing) { dashboard.Refresh(); UpdateSidebarActiveProject(); ScheduleWorkspaceSave(); }
         };
         Dock.ActiveContentChanged += (_, _) =>
         {
             if (focusedDocument is not null && !ReferenceEquals(Dock.ActiveContent, focusedDocument.Content)) ExitFocusMode();
             UpdateActiveProjectBorders();
-            if (Dock.ActiveContent is ProjectView view) terminal.SetDirectory(view.Project.Entry.Path);
             UpdateDashboardButton();
         };
         SourceInitialized += (_, _) => { var flag = 1; DwmSetWindowAttribute(new WindowInteropHelper(this).Handle, 20, ref flag, sizeof(int)); };
         Loaded += async (_, _) =>
         {
-            if (loaded) return; loaded = true;
-            RestoreLayout(); Redraw();
-            foreach (var (id, view) in views.ToArray())
-                if (state.OpenFiles.TryGetValue(id, out var paths))
-                    foreach (var path in paths.Where(File.Exists)) await view.OpenFileAsync(path);
+            if (loaded) return; loaded = true; restoringSession = true;
+            try
+            {
+                RestoreLayout(); Redraw(); ShowTerminal(sidebarActiveProject);
+                foreach (var (id, view) in views.ToArray())
+                    if (state.OpenFiles.TryGetValue(id, out var paths))
+                        foreach (var path in paths.Where(File.Exists)) await view.OpenFileAsync(path);
+            }
+            // Saving a half-restored session would drop the files not yet reopened.
+            finally { restoringSession = false; }
             await RefreshStatusesAsync();
             await RefreshClaudeSessionsAsync();
         };
@@ -137,9 +153,127 @@ public partial class MainWindow : Window
             if (e.Key == Key.Oem3 && Keyboard.Modifiers == ModifierKeys.Control) { e.Handled = true; ToggleTerminal(); }
         };
         refreshTimer = new(TimeSpan.FromSeconds(15), DispatcherPriority.Background, async (_, _) => await RefreshStatusesAsync(), Dispatcher);
-        fileStatusTimer = new(TimeSpan.FromMilliseconds(750), DispatcherPriority.Background, async (_, _) => { fileStatusTimer!.Stop(); await RefreshStatusesAsync(); }, Dispatcher);
+        fileStatusTimer = new(TimeSpan.FromMilliseconds(750), DispatcherPriority.Background, async (_, _) =>
+        {
+            fileStatusTimer!.Stop();
+            var only = pendingGitRefreshAll ? null : pendingGitRefresh.ToArray();
+            pendingGitRefreshAll = false; pendingGitRefresh.Clear();
+            await RefreshStatusesAsync(only);
+        }, Dispatcher);
         fileStatusTimer.Stop();
         claudeTimer = new(TimeSpan.FromSeconds(2), DispatcherPriority.Background, async (_, _) => await RefreshClaudeSessionsAsync(), Dispatcher);
+        workspaceSaveTimer = new(TimeSpan.FromSeconds(2), DispatcherPriority.Background, (_, _) =>
+        {
+            workspaceSaveTimer!.Stop();
+            if (closing || !loaded || restoringSession) return;
+            SaveWorkspace();
+            // Focus mode collapses sibling panes; ExitFocusMode schedules the layout save instead.
+            if (!FocusModeActive) SaveLayout();
+        }, Dispatcher);
+        workspaceSaveTimer.Stop();
+        // git status never contacts the remote; fetch about 20 s after startup, then every 10 minutes, so "behind" counts stay current.
+        fetchTimer = new(TimeSpan.FromSeconds(20), DispatcherPriority.Background, async (_, _) => { fetchTimer!.Interval = TimeSpan.FromMinutes(10); await FetchAllAsync(); }, Dispatcher);
+    }
+    /// <summary>Quiet background `git fetch` for every Git project, four at a time; no Busy state, no output tab switch, one logged failure per project until it succeeds again.</summary>
+    internal async Task FetchAllAsync()
+    {
+        if (fetching || pulling || closing || !loaded) return;
+        fetching = true;
+        try
+        {
+            using var gate = new SemaphoreSlim(4);
+            await Task.WhenAll(Projects.Where(p => p.Git?.IsRepository == true).ToArray().Select(async project =>
+            {
+                await gate.WaitAsync();
+                try
+                {
+                    if (project.Busy || pulling || closing || !Projects.Contains(project)) return;
+                    // A hanging remote would hold the project's Git lock and stall status refreshes.
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(operations.Token); timeout.CancelAfter(TimeSpan.FromMinutes(2));
+                    CommandResult result;
+                    try { result = await git.FetchAsync(project.Entry.Path, null, timeout.Token); }
+                    catch (OperationCanceledException) when (!operations.IsCancellationRequested) { result = new(-1, "timed out after 2 minutes"); }
+                    catch (OperationCanceledException) { return; }
+                    catch (Exception ex) { result = new(-1, ex.Message); }
+                    if (closing || !Projects.Contains(project)) return;
+                    if (result.Success) fetchFailed.Remove(project);
+                    else if (fetchFailed.Add(project)) Log($"[{project.Entry.Name}] Background fetch failed: {result.Output.Trim()}");
+                    ScheduleGitRefresh(project);
+                }
+                finally { gate.Release(); }
+            }));
+        }
+        finally { fetching = false; }
+    }
+    /// <summary>Makes the project's terminal (null = shared fallback) the visible one. It is created only when the Terminal tab displays it or <paramref name="create"/> is set.</summary>
+    private TerminalControl? ShowTerminal(ProjectState? project, bool create = false)
+    {
+        if (closing || !loaded) return null;
+        if (project is not null && !Projects.Contains(project)) project = null;
+        terminalProject = project;
+        var target = project is null ? fallbackTerminal : terminals.GetValueOrDefault(project);
+        if (target is null && (create || TerminalVisible && BottomTabs.SelectedIndex == 0)) target = CreateTerminal(project);
+        if (!ReferenceEquals(target, visibleTerminal))
+        {
+            // Hidden (not collapsed) keeps every terminal at the panel size, so background shells keep their layout.
+            foreach (var child in TerminalHost.Children.OfType<TerminalControl>()) child.Visibility = ReferenceEquals(child, target) ? Visibility.Visible : Visibility.Hidden;
+            visibleTerminal = target;
+        }
+        UpdateTerminalLabel();
+        return target;
+    }
+    private TerminalControl CreateTerminal(ProjectState? project)
+    {
+        var terminal = new TerminalControl(project?.Entry.Path, project?.Entry.Name) { Visibility = Visibility.Hidden };
+        terminal.Log += Log;
+        terminal.TaskOutput += (line, directory) => LogAt(line, directory);
+        terminal.LocationActivated += async location => await OpenLocationAsync(location);
+        terminal.StateChanged += _ => { if (ReferenceEquals(terminal, visibleTerminal)) UpdateTerminalLabel(); Redraw(); };
+        if (project is null) fallbackTerminal = terminal; else terminals[project] = terminal;
+        TerminalHost.Children.Add(terminal);
+        return terminal;
+    }
+    private void UpdateTerminalLabel()
+    {
+        TerminalLabel.Text = visibleTerminal?.State ?? "PowerShell · " + (terminalProject?.Entry.Name ?? "shared");
+        StopButton.IsEnabled = visibleTerminal?.IsRunning == true;
+    }
+    /// <summary>Shows the bottom panel with the project's terminal, creating it if needed.</summary>
+    private TerminalControl? RevealTerminal(ProjectState project)
+    {
+        terminalProject = project;
+        SetTerminalVisible(true); BottomTabs.SelectedIndex = 0;
+        return ShowTerminal(project, true);
+    }
+    /// <summary>Types a command into the project's interactive shell, unless a project run occupies that terminal.</summary>
+    internal async Task<bool> RunInTerminalAsync(ProjectState project, string command)
+    {
+        if (closing || !Projects.Contains(project)) return false;
+        if (RunningProject == project || TerminalOf(project)?.IsRunning == true) { SetStatus($"{project.Entry.Name}'s terminal is busy with a project run; stop it first."); return false; }
+        if (RevealTerminal(project) is not { } terminal) return false;
+        try
+        {
+            if (!await terminal.SendLineAsync(command)) { SetStatus($"{project.Entry.Name}'s terminal is busy; command not sent."); return false; }
+            terminal.FocusTerminal(); SetStatus($"{project.Entry.Name} · {command}"); return true;
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException) { SetStatus("Terminal is not ready: " + ex.Message); return false; }
+    }
+    /// <summary>Debounced save of workspace state and the dock layout, so a crash keeps the current session.</summary>
+    internal void ScheduleWorkspaceSave()
+    {
+        if (closing || !loaded || restoringSession || savingLayout) return;
+        workspaceSaveTimer.Stop(); workspaceSaveTimer.Start();
+    }
+    private void SaveLayout()
+    {
+        savingLayout = true;
+        try
+        {
+            Directory.CreateDirectory(store.DirectoryPath);
+            var temp = store.LayoutPath + ".tmp"; new XmlLayoutSerializer(Dock).Serialize(temp); File.Move(temp, store.LayoutPath, true);
+        }
+        catch (Exception ex) { Log("Layout save failed: " + ex.Message); }
+        finally { savingLayout = false; }
     }
     internal async Task RefreshClaudeSessionsAsync()
     {
@@ -151,19 +285,23 @@ public partial class MainWindow : Window
             var updates = await Task.Run(() =>
             {
                 var snapshot = claudeSessions.Read();
-                return projects.Select(project => (Project: project,
-                    Sessions: ClaudeProjectMatcher.Match(project.Entry.Path, snapshot.Sessions), snapshot.Warning)).ToArray();
+                var matches = ClaudeProjectMatcher.MatchAll(projects.Select(p => p.Entry.Path), snapshot.Sessions);
+                return projects.Select(project => (Project: project, Sessions: matches[project.Entry.Path], snapshot.Warning)).ToArray();
             });
             if (closing) return;
-            var changed = false;
+            var changed = false; var newlyWaiting = 0;
             foreach (var update in updates)
             {
                 if (!Projects.Contains(update.Project)) continue;
                 var activity = update.Project.Claude;
+                var wasWaiting = IsWaiting(update.Project);
                 changed |= !activity.Sessions.SequenceEqual(update.Sessions) || activity.Warning != update.Warning;
                 activity.Update(update.Sessions, update.Warning);
+                if (!wasWaiting && IsWaiting(update.Project)) newlyWaiting++;
             }
             if (changed) RefreshClaudeIndicators();
+            // Floating project windows count as Vibedev being in front.
+            if (newlyWaiting > 0 && !(Application.Current?.Windows.OfType<Window>().Any(w => w.IsActive) ?? IsActive)) FlashTaskbar();
         }
         catch (Exception ex)
         {
@@ -180,13 +318,39 @@ public partial class MainWindow : Window
         if (project.OpenTaskCount == count) return;
         project.OpenTaskCount = count;
         if (closing) return;
-        if (sidebarTaskCounts.TryGetValue(project, out var label)) SetTaskCount(label, count);
+        if (sidebarRows.FirstOrDefault(r => r.Project == project) is { } row) SetTaskCount(row.Tasks, count);
         RefreshClaudeIndicators();
     }
     private void RefreshClaudeIndicators()
     {
-        foreach (var (project, indicator) in sidebarIndicators) DashboardView.UpdateIndicator(indicator, project);
-        dashboard.Refresh();
+        foreach (var row in sidebarRows) DashboardView.UpdateIndicator(row.Indicator, row.Project);
+        dashboard.Refresh(); UpdateWaitingTitle();
+    }
+    private static bool IsWaiting(ProjectState project) => project.Claude.Light(project.OpenTaskCount) == ClaudeActivityLight.Orange;
+    private void UpdateWaitingTitle()
+    {
+        var waiting = Projects.Count(IsWaiting);
+        var title = waiting > 0 ? $"{baseTitle} · {waiting} waiting" : baseTitle;
+        if (Title != title) Title = title;
+    }
+    /// <summary>Flashes the taskbar button until Vibedev comes to the foreground.</summary>
+    private void FlashTaskbar()
+    {
+        var handle = new WindowInteropHelper(this).Handle; if (handle == IntPtr.Zero) return;
+        var info = new FlashInfo { Size = (uint)Marshal.SizeOf<FlashInfo>(), Window = handle, Flags = 3 /* FLASHW_ALL */ | 12 /* FLASHW_TIMERNOFG */ };
+        FlashWindowEx(ref info);
+    }
+    // W opens the next project whose Claude session waits for input, in sidebar order after the active project.
+    private bool OpenNextWaitingProject()
+    {
+        var active = (Documents().FirstOrDefault(d => d.IsActive)?.Content as ProjectView)?.Project ?? sidebarActiveProject;
+        var start = active is null ? -1 : Projects.IndexOf(active);
+        for (var i = 1; i <= Projects.Count; i++)
+        {
+            var project = Projects[(start + i) % Projects.Count];
+            if (IsWaiting(project)) { OpenProject(project); return true; }
+        }
+        return false;
     }
     private void ConfigureProjectPanes()
     {
@@ -201,6 +365,7 @@ public partial class MainWindow : Window
         UpdateActiveProjectBorders();
         UpdateDashboardButton();
         if (!closing && !dashboard.DisplayedProjects.SequenceEqual(OpenProjects)) dashboard.Refresh();
+        ScheduleWorkspaceSave();
     }
     private void InitializeLayout()
     {
@@ -281,20 +446,23 @@ public partial class MainWindow : Window
     private void UpdateSidebarActiveProject()
     {
         var open = Documents().Select(d => d.Content).OfType<ProjectView>().Select(v => v.Project).ToHashSet();
-        sidebarActiveProject = (Documents().FirstOrDefault(d => d.IsActive)?.Content as ProjectView)?.Project
+        var previous = sidebarActiveProject;
+        sidebarActiveProject =(Documents().FirstOrDefault(d => d.IsActive)?.Content as ProjectView)?.Project
             ?? (sidebarActiveProject is not null && open.Contains(sidebarActiveProject) ? sidebarActiveProject : null);
-        foreach (var item in ProjectList.Items.OfType<ListBoxItem>())
+        foreach (var row in sidebarRows)
         {
-            if (item.Content is not Border { Child: Grid { Children: [StackPanel { Children: [DockPanel { Children: [_, TextBlock name] }, ..] }, ..] } } frame) continue;
-            var active = item.Tag == sidebarActiveProject;
-            frame.Background = active ? Ui.Brush("#2C2838") : System.Windows.Media.Brushes.Transparent;
-            frame.BorderBrush = active ? Ui.Brush("#A78BFA") : System.Windows.Media.Brushes.Transparent;
-            name.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
-            name.Foreground = Ui.Brush(active || open.Contains((ProjectState)item.Tag) ? "#F4F4F5" : "#D4D4DC");
+            var active = row.Project == sidebarActiveProject;
+            row.Frame.Background = active ? Ui.Brush("#2C2838") : System.Windows.Media.Brushes.Transparent;
+            row.Frame.BorderBrush = active ? Ui.Brush("#A78BFA") : System.Windows.Media.Brushes.Transparent;
+            row.Name.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+            row.Name.Foreground = Ui.Brush(active || open.Contains(row.Project) ? "#F4F4F5" : "#D4D4DC");
         }
+        // The bottom Terminal tab follows the same notion of the active project; a Run may show another until this changes.
+        if (previous != sidebarActiveProject) ShowTerminal(sidebarActiveProject);
     }
     // Tests synthesize key events, which cannot change the real keyboard state.
-    // 1-9 switch to the numbered sidebar project; C jumps to the active project's commit message.
+    // 1-9 switch to the numbered sidebar project; C jumps to the active project's commit message;
+    // W cycles through projects whose Claude session waits for input.
     private bool HandleProjectKey(KeyEventArgs e)
     {
         var number = e.Key is >= Key.D1 and <= Key.D9 ? e.Key - Key.D0 : e.Key is >= Key.NumPad1 and <= Key.NumPad9 ? e.Key - Key.NumPad0 : 0;
@@ -302,6 +470,13 @@ public partial class MainWindow : Window
         {
             e.Handled = true;
             if (!e.IsRepeat && number <= numberedProjects.Count) OpenProject(numberedProjects[number - 1]);
+            return true;
+        }
+        if (e.Key == Key.W)
+        {
+            if (!Projects.Any(IsWaiting)) return false;
+            e.Handled = true;
+            if (!e.IsRepeat) OpenNextWaitingProject();
             return true;
         }
         if (e.Key is not (Key.C or Key.R)) return false;
@@ -315,9 +490,9 @@ public partial class MainWindow : Window
     internal async Task PullOneAsync(ProjectState project)
     {
         if (project.Busy || pulling || closing) return;
-        project.Pull = PullState.Pulling; Redraw();
+        project.Pull = PullState.Pulling; Redraw(project);
         try { project.Pull = await GitActionAsync(project, "pull") ? PullState.Succeeded : PullState.Failed; }
-        finally { if (project.Pull == PullState.Pulling) project.Pull = PullState.None; Redraw(); }
+        finally { if (project.Pull == PullState.Pulling) project.Pull = PullState.None; Redraw(project); }
     }
     private List<ProjectState> numberedProjects = [];
     internal Func<ModifierKeys> Modifiers { get; set; } = () => Keyboard.Modifiers;
@@ -381,6 +556,7 @@ public partial class MainWindow : Window
     }
     private void ExitFocusMode()
     {
+        if (focusedDocument is not null) ScheduleWorkspaceSave();
         focusedDocument = null;
         focusMode?.Dispose(); focusMode = null; focusLayout = [];
         if (focusedFloatingWindow is { } floating)
@@ -452,7 +628,7 @@ public partial class MainWindow : Window
             {
                 ExitFocusMode();
                 if (document.IsFloating) document.Dock(); else document.Float();
-                document.IsActive = true; document.IsSelected = true; dashboard.Refresh(); SaveWorkspace();
+                document.IsActive = true; document.IsSelected = true; dashboard.Refresh(); SaveWorkspace(); ScheduleWorkspaceSave();
             };
             menu.Items.Add(floating);
             menu.Items.Add(new Separator());
@@ -475,8 +651,8 @@ public partial class MainWindow : Window
             var replacement = CreateView(project, document.ContentId);
             document.Content = replacement; document.Title = project.Entry.Name; WireView(document);
             previous.Dispose();
-            document.IsSelected = true; document.IsActive = true; terminal.SetDirectory(project.Entry.Path);
-            dashboard.Refresh(); SaveWorkspace(); return true;
+            document.IsSelected = true; document.IsActive = true; UpdateSidebarActiveProject();
+            dashboard.Refresh(); SaveWorkspace(); ScheduleWorkspaceSave(); return true;
         }
         finally { replacing.Remove(document); }
     }
@@ -494,14 +670,14 @@ public partial class MainWindow : Window
             var placeholder = new LayoutDocument();
             firstPane.ReplaceChild(first, placeholder); secondPane.ReplaceChild(second, first); firstPane.ReplaceChild(placeholder, second);
         }
-        first.IsActive = true; dashboard.Refresh(); SaveWorkspace();
+        first.IsActive = true; dashboard.Refresh(); SaveWorkspace(); ScheduleWorkspaceSave();
     }
     public void OpenProject(ProjectState project)
     {
         var existing = Documents().FirstOrDefault(d => d.Content is ProjectView v && v.Project == project);
         if (existing is null) { existing = NewProjectDocument(project); MainPane().Children.Add(existing); }
-        existing.IsActive = true; existing.IsSelected = true; terminal.SetDirectory(project.Entry.Path);
-        dashboard.Refresh();
+        existing.IsActive = true; existing.IsSelected = true; UpdateSidebarActiveProject(); ShowTerminal(project);
+        dashboard.Refresh(); ScheduleWorkspaceSave();
     }
     internal LayoutDocument OpenProjectWindow(ProjectState project)
     {
@@ -512,7 +688,7 @@ public partial class MainWindow : Window
         MainPane().Children.Add(document);
         document.IsSelected = true; document.IsActive = true;
         document.Float();
-        dashboard.Refresh();
+        dashboard.Refresh(); ScheduleWorkspaceSave();
         return document;
     }
     private void DragProjectDocument(LayoutDocument document, Point screenPosition)
@@ -538,7 +714,7 @@ public partial class MainWindow : Window
             if (Mouse.LeftButton != MouseButtonState.Pressed) return;
             var coordinates = new IntPtr(unchecked((int)(((uint)(int)screenPosition.Y << 16) | ((uint)(int)screenPosition.X & 0xffff))));
             SendMessage(new WindowInteropHelper(window).Handle, 0x00A1 /* WM_NCLBUTTONDOWN */, new IntPtr(2) /* HTCAPTION */, coordinates);
-            if (!closing) SaveWorkspace();
+            if (!closing) { SaveWorkspace(); ScheduleWorkspaceSave(); }
         });
     }
     private void Split(LayoutDocument source, Orientation orientation)
@@ -554,7 +730,7 @@ public partial class MainWindow : Window
         var group = new LayoutDocumentPaneGroup { Orientation = orientation, DockWidth = pane.DockWidth, DockHeight = pane.DockHeight };
         parent.ReplaceChild(pane, group); group.Children.Add(pane);
         var newPane = new LayoutDocumentPane(); var doc = NewProjectDocument(project); newPane.Children.Add(doc); group.Children.Add(newPane); doc.IsActive = true;
-        dashboard.Refresh();
+        dashboard.Refresh(); ScheduleWorkspaceSave();
     }
     private ProjectState? ChooseProject()
     {
@@ -595,7 +771,13 @@ public partial class MainWindow : Window
         catch (Exception ex) { Ui.Error(ex.Message, this); }
     }
     public async void RefreshStatuses() { await RefreshStatusesAsync(); await RefreshClaudeSessionsAsync(); }
-    internal void ScheduleGitRefresh() { if (!closing) { fileStatusTimer.Stop(); fileStatusTimer.Start(); } }
+    /// <summary>Refreshes Git status 750 ms after the last request; only the requested projects, or all for null.</summary>
+    internal void ScheduleGitRefresh(ProjectState? project = null)
+    {
+        if (closing) return;
+        if (project is null) pendingGitRefreshAll = true; else pendingGitRefresh.Add(project);
+        fileStatusTimer.Stop(); fileStatusTimer.Start();
+    }
     internal async Task<bool> SaveProjectFilesAsync(ProjectState project, IEnumerable<string> paths)
     {
         var selected = paths.ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -606,7 +788,7 @@ public partial class MainWindow : Window
     internal async Task<bool> ChangeGitIndexAsync(ProjectState project, Func<Task<CommandResult>> action)
     {
         if (project.Busy || closing) return false;
-        project.Busy = true; Redraw();
+        project.Busy = true; Redraw(project);
         try
         {
             var result = await action(); project.Failed = !result.Success;
@@ -617,25 +799,46 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException) { return false; }
         catch (Exception ex) { project.Failed = true; project.Activity = ex.Message; Log($"[{project.Entry.Name}] {ex.Message}"); return false; }
-        finally { project.Busy = false; Redraw(); foreach (var view in views.Values.Where(v => v.Project == project).ToArray()) _ = view.GitView.RefreshAsync(); }
+        finally { project.Busy = false; Redraw(project); foreach (var view in views.Values.Where(v => v.Project == project).ToArray()) _ = view.GitView.RefreshAsync(); }
     }
-    internal async Task RefreshStatusesAsync()
+    /// <summary>Reads Git status and task counts for the given projects (null = all), four at a time.</summary>
+    internal async Task RefreshStatusesAsync(IReadOnlyCollection<ProjectState>? only = null)
     {
-        if (refreshing || closing) return; refreshing = true;
+        if (closing) return;
+        if (refreshing)
+        {
+            // A running full pass covers another full request; anything else runs after this pass,
+            // because the pass may already have read a project before its files changed.
+            if (only is null) { if (!refreshingAll) pendingGitRefreshAll = true; }
+            else pendingGitRefresh.UnionWith(only);
+            return;
+        }
+        refreshing = true; refreshingAll = only is null;
         try
         {
-            foreach (var project in Projects.ToArray())
+            var targets = (only ?? Projects).Where(Projects.Contains).Distinct().ToArray();
+            using var gate = new SemaphoreSlim(4);
+            await Task.WhenAll(targets.Select(async project =>
             {
-                if (project.Busy) continue;
-                try { project.Git = await git.StatusAsync(project.Entry.Path, operations.Token); }
-                catch (OperationCanceledException) { return; }
-                catch (Exception ex) { project.Git = new(false, "Unavailable", 0, ex.Message); }
-                try { project.OpenTaskCount = await Task.Run(() => ProjectTasksView.CountOpenTasks(project.Entry.Path)); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-            }
+                await gate.WaitAsync();
+                try
+                {
+                    if (project.Busy || closing) return;
+                    try { project.Git = await git.StatusAsync(project.Entry.Path, operations.Token); }
+                    catch (OperationCanceledException) { return; }
+                    catch (Exception ex) { project.Git = new(false, "Unavailable", 0, ex.Message); }
+                    try { project.OpenTaskCount = await Task.Run(() => ProjectTasksView.CountOpenTasks(project.Entry.Path)); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                }
+                finally { gate.Release(); }
+            }));
             if (!closing) Redraw();
         }
-        finally { refreshing = false; }
+        finally
+        {
+            refreshing = refreshingAll = false;
+            if (!closing && (pendingGitRefreshAll || pendingGitRefresh.Count > 0)) { fileStatusTimer.Stop(); fileStatusTimer.Start(); }
+        }
     }
     public async void GitAction(ProjectState project, string action)
     {
@@ -652,7 +855,7 @@ public partial class MainWindow : Window
     internal async Task<bool> GitActionAsync(ProjectState project, string action, string? message = null)
     {
         if (project.Busy || closing) return false;
-        project.Busy = true; project.Activity = action + "…"; project.Failed = false; Redraw(); SetTerminalVisible(true); BottomTabs.SelectedIndex = 1;
+        project.Busy = true; project.Activity = action + "…"; project.Failed = false; Redraw(project); SetTerminalVisible(true); BottomTabs.SelectedIndex = 1;
         Log($"[{project.Entry.Name}] git {action}");
         try
         {
@@ -684,7 +887,7 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException) { project.Activity = action + " cancelled"; return false; }
         catch (Exception ex) { project.Failed = true; project.Activity = action + " failed"; Log($"[{project.Entry.Name}] {ex.Message}"); return false; }
-        finally { project.Busy = false; SetStatus(project.Entry.Name + " · " + project.Activity); if (!closing) { Redraw(); foreach (var view in views.Values.Where(v => v.Project == project).ToArray()) _ = view.GitView.RefreshAsync(); } }
+        finally { project.Busy = false; SetStatus(project.Entry.Name + " · " + project.Activity); if (!closing) { Redraw(project); foreach (var view in views.Values.Where(v => v.Project == project).ToArray()) _ = view.GitView.RefreshAsync(); } }
     }
     public async void PullAll(bool openOnly = false) => await PullAllAsync(openOnly ? OpenProjects : Projects, openOnly ? "open projects" : "all");
     /// <summary>Pulls the projects a few at a time; each sidebar row shows queued, pulling, then a check or a cross.</summary>
@@ -705,9 +908,9 @@ public partial class MainWindow : Window
                 try
                 {
                     if (closing) { project.Pull = PullState.None; return; }
-                    project.Pull = PullState.Pulling; Redraw();
+                    project.Pull = PullState.Pulling; Redraw(project);
                     project.Pull = await GitActionAsync(project, "pull") ? PullState.Succeeded : PullState.Failed;
-                    Redraw();
+                    Redraw(project);
                 }
                 finally { gate.Release(); }
             }));
@@ -725,7 +928,7 @@ public partial class MainWindow : Window
             foreach (var panel in views.Values.Where(panel => panel.Project == view.Project).ToArray())
                 if (!await panel.SaveAllAsync()) return;
             var plan = LaunchService.Resolve(view.Project.Entry.Path, config);
-            SetTerminalVisible(true); BottomTabs.SelectedIndex = 0;
+            if (RevealTerminal(view.Project) is not { } terminal) return;
             SetStatus($"Running {view.Project.Entry.Name} / {config.Name}");
             await terminal.RunAsync(view.Project.Entry.Name + " / " + config.Name, plan);
             SetStatus("Run finished · " + view.Project.Entry.Name);
@@ -739,38 +942,97 @@ public partial class MainWindow : Window
         if (doc is not null) doc.Title = view.Project.Entry.Name + (view.Editors.Any(e => e.IsDirty) ? " ●" : "");
         view.ProjectTitle.Text = view.Project.Entry.Name + (view.Editors.Any(e => e.IsDirty) ? " ●" : "");
     }
-    private void Redraw()
+    /// <summary>One sidebar row; its parts are updated in place so drags, tooltips and spinners survive refreshes.</summary>
+    private sealed record SidebarRow(ProjectState Project, ListBoxItem Item, Border Frame, Grid Grid, TextBlock Name, TextBlock Branch, System.Windows.Shapes.Ellipse Indicator, TextBlock Tasks, TextBlock Dirty, TextBlock Number)
+    {
+        public FrameworkElement? Pull { get; set; }
+        public PullState PullShown { get; set; }
+    }
+    /// <summary>Updates the sidebar, dashboard and project views. With a project, only that row and its views refresh.</summary>
+    private void Redraw(ProjectState? only = null)
     {
         if (closing) return;
+        var listed = ListedProjects.ToList();
+        if (!listed.SequenceEqual(sidebarRows.Select(r => r.Project)))
+        {
+            // Removing the dragged ListBoxItem would cancel the drag; rebuild once it ends.
+            if (sidebarDrag is not null) sidebarRebuildPending = true;
+            else { RebuildSidebar(listed); only = null; }
+        }
+        foreach (var row in sidebarRows) if (only is null || row.Project == only) UpdateSidebarRow(row);
+        ProjectCount.Text = Projects.Count.ToString(); ScanRootLabel.Text = state.ScanRoot ?? "Find repositories in subfolders";
+        PullAllButton.IsEnabled = !pulling && ProjectList.Items.Count > 0;
+        if (only is null) { UpdateSidebarActiveProject(); UpdateWaitingTitle(); }
+        dashboard.Refresh();
+        RefreshViews(only);
+    }
+    // Each view on its Git tab spawns git processes in RefreshState, so only refresh views whose project changed.
+    private void RefreshViews(ProjectState? only)
+    {
+        var changed = new HashSet<ProjectState>();
+        IEnumerable<ProjectState> targets = only is null ? Projects : [only];
+        foreach (var project in targets)
+        {
+            var snapshot = (project.Git, project.Busy, project.Failed, project.Activity);
+            if (only is not null || !viewStates.TryGetValue(project, out var previous) || previous != snapshot) { viewStates[project] = snapshot; changed.Add(project); }
+        }
+        if (only is null) foreach (var gone in viewStates.Keys.Where(p => !Projects.Contains(p)).ToArray()) viewStates.Remove(gone);
+        // The Run button depends on whether any project runs.
+        var all = viewRunningProject != RunningProject; viewRunningProject = RunningProject;
+        foreach (var view in views.Values.ToArray()) if (all || changed.Contains(view.Project)) view.RefreshState();
+    }
+    private void RebuildSidebar(List<ProjectState> listed)
+    {
         listing = true;
         var selected = (ProjectList.SelectedItem as ListBoxItem)?.Tag as ProjectState;
-        ProjectList.Items.Clear();
-        sidebarTaskCounts.Clear(); sidebarIndicators.Clear();
-        numberedProjects = ListedProjects.Take(9).ToList();
-        foreach (var p in ListedProjects)
+        ProjectList.Items.Clear(); sidebarRows.Clear();
+        numberedProjects = listed.Take(9).ToList();
+        foreach (var p in listed)
         {
             var text = new StackPanel(); var title = Ui.Text(p.Entry.Name, 12); title.TextTrimming = TextTrimming.CharacterEllipsis; title.TextWrapping = TextWrapping.NoWrap;
-            var indicator = DashboardView.CreateIndicator(p); sidebarIndicators[p] = indicator;
+            var indicator = DashboardView.CreateIndicator(p);
             var heading = new DockPanel(); heading.Children.Add(indicator); heading.Children.Add(title); text.Children.Add(heading);
-            var branch = Ui.Text(p.Failed ? p.Activity : p.Git?.Summary ?? "Local project", 11, p.Failed ? "#F87171" : "#A1A1AA"); branch.TextTrimming = TextTrimming.CharacterEllipsis; branch.TextWrapping = TextWrapping.NoWrap; branch.Margin = new(18, 3, 0, 0); text.Children.Add(branch);
-            var row = new Grid { ColumnDefinitions = { new() { Width = new GridLength(20) }, new() { Width = new GridLength(1, GridUnitType.Star) }, new() { Width = new GridLength(24) }, new() { Width = new GridLength(30) }, new() { Width = new GridLength(30) } } };
-            Grid.SetColumn(text, 1); row.Children.Add(text);
-            var pull = PullIndicator(p); Grid.SetColumn(pull, 2); row.Children.Add(pull);
-            var tasks = Ui.Text("", 11); tasks.TextAlignment = TextAlignment.Right; tasks.VerticalAlignment = VerticalAlignment.Center; SetTaskCount(tasks, p.OpenTaskCount); Grid.SetColumn(tasks, 3); row.Children.Add(tasks); sidebarTaskCounts[p] = tasks;
-            var changed = p.Git?.IsRepository == true ? p.Git.Changes : 0;
-            var dirty = Ui.Text(changed > 0 ? changed.ToString() : "", 11, "#FB923C"); dirty.FontWeight = FontWeights.SemiBold; dirty.TextAlignment = TextAlignment.Right; dirty.VerticalAlignment = VerticalAlignment.Center; dirty.ToolTip = changed == 1 ? "1 uncommitted file" : $"{changed} uncommitted files"; Grid.SetColumn(dirty, 4); row.Children.Add(dirty);
-            var slot = numberedProjects.IndexOf(p);
-            var number = Ui.Text(slot >= 0 ? (slot + 1).ToString() : "", 11, "#A78BFA"); number.FontWeight = FontWeights.SemiBold; number.VerticalAlignment = VerticalAlignment.Center; number.ToolTip = slot >= 0 ? $"Press {slot + 1} to open this project" : null; row.Children.Add(number);
-            var frame = new Border { Child = row, Padding = new(8, 8, 10, 8), BorderThickness = new(2, 0, 0, 0), BorderBrush = System.Windows.Media.Brushes.Transparent, CornerRadius = new(3) };
-            var item = new ListBoxItem { Content = frame, Tag = p, Padding = new(0), Margin = new(0, 0, 0, 2), ToolTip = p.Entry.Path + (p.Git?.IsRepository == true ? "\n" + p.Git.Branch : "") + "\nClick to open; drag out to create a new project window" }; ProjectList.Items.Add(item); if (p == selected) ProjectList.SelectedItem = item;
+            var branch = Ui.Text("", 11); branch.TextTrimming = TextTrimming.CharacterEllipsis; branch.TextWrapping = TextWrapping.NoWrap; branch.Margin = new(18, 3, 0, 0); text.Children.Add(branch);
+            var grid = new Grid { ColumnDefinitions = { new() { Width = new GridLength(20) }, new() { Width = new GridLength(1, GridUnitType.Star) }, new() { Width = new GridLength(24) }, new() { Width = new GridLength(30) }, new() { Width = new GridLength(30) } } };
+            Grid.SetColumn(text, 1); grid.Children.Add(text);
+            var tasks = Ui.Text("", 11); tasks.TextAlignment = TextAlignment.Right; tasks.VerticalAlignment = VerticalAlignment.Center; Grid.SetColumn(tasks, 3); grid.Children.Add(tasks);
+            var dirty = Ui.Text("", 11, "#FB923C"); dirty.FontWeight = FontWeights.SemiBold; dirty.TextAlignment = TextAlignment.Right; dirty.VerticalAlignment = VerticalAlignment.Center; Grid.SetColumn(dirty, 4); grid.Children.Add(dirty);
+            var number = Ui.Text("", 11, "#A78BFA"); number.FontWeight = FontWeights.SemiBold; number.VerticalAlignment = VerticalAlignment.Center; grid.Children.Add(number);
+            var frame = new Border { Child = grid, Padding = new(8, 8, 10, 8), BorderThickness = new(2, 0, 0, 0), BorderBrush = System.Windows.Media.Brushes.Transparent, CornerRadius = new(3) };
+            var item = new ListBoxItem { Content = frame, Tag = p, Padding = new(0), Margin = new(0, 0, 0, 2) }; ProjectList.Items.Add(item); if (p == selected) ProjectList.SelectedItem = item;
             AttachSidebarDrag(item, p);
             item.ContextMenu = CreateSidebarProjectMenu(p);
+            sidebarRows.Add(new(p, item, frame, grid, title, branch, indicator, tasks, dirty, number));
         }
-        listing = false; ProjectCount.Text = Projects.Count.ToString(); ScanRootLabel.Text = state.ScanRoot ?? "Find repositories in subfolders";
-        PullAllButton.IsEnabled = !pulling && ProjectList.Items.Count > 0;
-        UpdateSidebarActiveProject();
-        dashboard.Refresh(); foreach (var view in views.Values.ToArray()) view.RefreshState();
+        listing = false;
     }
+    private void UpdateSidebarRow(SidebarRow row)
+    {
+        var p = row.Project;
+        DashboardView.UpdateIndicator(row.Indicator, p);
+        SetText(row.Branch, p.Failed ? p.Activity : p.Git?.Summary ?? "Local project", p.Failed ? "#F87171" : "#A1A1AA");
+        SetTaskCount(row.Tasks, p.OpenTaskCount);
+        var changed = p.Git?.IsRepository == true ? p.Git.Changes : 0;
+        SetText(row.Dirty, changed > 0 ? changed.ToString() : ""); SetTip(row.Dirty, changed == 1 ? "1 uncommitted file" : $"{changed} uncommitted files");
+        var slot = numberedProjects.IndexOf(p);
+        SetText(row.Number, slot >= 0 ? (slot + 1).ToString() : ""); SetTip(row.Number, slot >= 0 ? $"Press {slot + 1} to open this project" : null);
+        SetTip(row.Item, p.Entry.Path + (p.Git?.IsRepository == true ? "\n" + p.Git.Branch : "") + "\nClick to open; drag out to create a new project window");
+        // A new indicator element would restart the spinner, so replace it only when the pull state changes.
+        if (row.Pull is null || row.PullShown != p.Pull)
+        {
+            var pull = PullIndicator(p); Grid.SetColumn(pull, 2);
+            var index = row.Pull is null ? 1 : row.Grid.Children.IndexOf(row.Pull);
+            if (row.Pull is not null) row.Grid.Children.Remove(row.Pull);
+            row.Grid.Children.Insert(index, pull); row.Pull = pull; row.PullShown = p.Pull;
+        }
+        else if (row.Pull is TextBlock label) SetTip(label, PullGlyph(p).Tip);
+    }
+    private static void SetText(TextBlock block, string text, string? color = null)
+    {
+        if (block.Text != text) block.Text = text;
+        if (color is not null && Ui.Brush(color) is var brush && (block.Foreground as SolidColorBrush)?.Color != brush.Color) block.Foreground = brush;
+    }
+    private static void SetTip(FrameworkElement element, string? tip) { if (!Equals(element.ToolTip, tip)) element.ToolTip = tip; }
     private void AttachSidebarDrag(ListBoxItem item, ProjectState project)
     {
         Point? origin = null; var reordering = false; ProjectState? target = null;
@@ -791,9 +1053,10 @@ public partial class MainWindow : Window
             foreach (var li in ProjectList.Items.OfType<ListBoxItem>())
                 if (li.Content is Border b) b.Background = next is not null && next != project && ReferenceEquals(li.Tag, next) ? Ui.Brush("#2F2545") : null;
             target = next;
+            if (next is null) UpdateSidebarActiveProject();
         }
-        void Reset() { origin = null; reordering = false; Highlight(null); if (item.IsMouseCaptured) item.ReleaseMouseCapture(); }
-        item.PreviewMouseLeftButtonDown += (_, e) => { if (!item.CaptureMouse()) return; origin = e.GetPosition(item); e.Handled = true; };
+        void Reset() { origin = null; reordering = false; Highlight(null); if (item.IsMouseCaptured) item.ReleaseMouseCapture(); EndSidebarDrag(item); }
+        item.PreviewMouseLeftButtonDown += (_, e) => { if (!item.CaptureMouse()) return; origin = e.GetPosition(item); sidebarDrag = item; e.Handled = true; };
         item.PreviewMouseMove += (_, e) =>
         {
             if (origin is not { } start) return;
@@ -819,13 +1082,19 @@ public partial class MainWindow : Window
             }
             else if (inside) { if (ProjectList.SelectedItem == item) OpenProject(project); else ProjectList.SelectedItem = item; }
         };
-        item.LostMouseCapture += (_, _) => { origin = null; reordering = false; };
+        item.LostMouseCapture += (_, _) => { origin = null; reordering = false; EndSidebarDrag(item); };
+    }
+    private void EndSidebarDrag(ListBoxItem item)
+    {
+        if (sidebarDrag != item) return;
+        sidebarDrag = null;
+        if (sidebarRebuildPending) { sidebarRebuildPending = false; Dispatcher.BeginInvoke(DispatcherPriority.Background, () => Redraw()); }
     }
     private IEnumerable<ProjectState> ListedProjects => Projects.Where(p => p.Entry.Name.Contains(ProjectFilter.Text, StringComparison.OrdinalIgnoreCase) || p.Entry.Path.Contains(ProjectFilter.Text, StringComparison.OrdinalIgnoreCase));
     private static void SetTaskCount(TextBlock label, int count)
     {
-        label.Text = count.ToString(); label.Foreground = Ui.Brush(count > 0 ? "#A78BFA" : "#5A5A66");
-        label.ToolTip = count == 1 ? "1 open task in tasks/open" : $"{count} open tasks in tasks/open";
+        SetText(label, count.ToString(), count > 0 ? "#A78BFA" : "#5A5A66");
+        SetTip(label, count == 1 ? "1 open task in tasks/open" : $"{count} open tasks in tasks/open");
     }
     private static FrameworkElement PullIndicator(ProjectState project)
     {
@@ -838,16 +1107,17 @@ public partial class MainWindow : Window
             rotation.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(0, 360, TimeSpan.FromSeconds(0.9)) { RepeatBehavior = RepeatBehavior.Forever });
             return spinner;
         }
-        var (glyph, color, tip) = project.Pull switch
-        {
-            PullState.Queued => ("•", "#5A5A66", "Waiting to pull"),
-            PullState.Succeeded => ("✓", "#4ADE80", "Pull succeeded"),
-            PullState.Failed => ("✗", "#F87171", "Pull failed" + (project.Activity.Length > 0 ? " · " + project.Activity : "")),
-            _ => ("", "#5A5A66", null)
-        };
+        var (glyph, color, tip) = PullGlyph(project);
         var label = Ui.Text(glyph, 13, color); label.FontWeight = FontWeights.Bold; label.TextAlignment = TextAlignment.Center; label.VerticalAlignment = VerticalAlignment.Center; label.ToolTip = tip;
         return label;
     }
+    private static (string Glyph, string Color, string? Tip) PullGlyph(ProjectState project) => project.Pull switch
+    {
+        PullState.Queued => ("•", "#5A5A66", "Waiting to pull"),
+        PullState.Succeeded => ("✓", "#4ADE80", "Pull succeeded"),
+        PullState.Failed => ("✗", "#F87171", "Pull failed" + (project.Activity.Length > 0 ? " · " + project.Activity : "")),
+        _ => ("", "#5A5A66", null)
+    };
     internal ContextMenu CreateSidebarProjectMenu(ProjectState project)
     {
         var menu = new ContextMenu { Style = (Style)FindResource("ProjectContextMenu") };
@@ -869,7 +1139,14 @@ public partial class MainWindow : Window
         var docs = Documents().Where(d => d.Content is ProjectView v && v.Project == project).ToArray();
         foreach (var doc in docs) if (!await ((ProjectView)doc.Content).CanCloseAsync()) return;
         foreach (var doc in docs) { allowedClose.Add(doc); doc.Close(); }
-        Projects.Remove(project); SaveWorkspace(); Redraw();
+        Projects.Remove(project); fetchFailed.Remove(project);
+        if (terminals.Remove(project, out var terminal))
+        {
+            TerminalHost.Children.Remove(terminal); terminal.Dispose();
+            if (ReferenceEquals(visibleTerminal, terminal)) visibleTerminal = null;
+        }
+        if (terminalProject == project || visibleTerminal is null) ShowTerminal(sidebarActiveProject);
+        SaveWorkspace(); Redraw();
     }
     internal async Task OpenLocationAsync(BuildLocation location)
     {
@@ -881,17 +1158,19 @@ public partial class MainWindow : Window
         document.IsActive = true; document.IsSelected = true;
         await ((ProjectView)document.Content).OpenLocationAsync(location);
     }
-    public void Log(string line) => LogAt(line, terminal?.CurrentDirectory ?? Environment.CurrentDirectory);
+    public void Log(string line) => LogAt(line, visibleTerminal?.CurrentDirectory ?? Environment.CurrentDirectory);
     private void LogAt(string line, string directory)
     {
         if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(() => LogAt(line, directory)); return; }
         if (closing) return;
-        outputContexts.Add((OperationOutput.Text.Length, directory));
-        OperationOutput.AppendText($"{DateTime.Now:HH:mm:ss}  {line}{Environment.NewLine}");
-        if (OperationOutput.Text.Length > 400000)
+        // Text.Length materializes the whole output, so track the length instead.
+        outputContexts.Add((outputLength, directory));
+        var entry = $"{DateTime.Now:HH:mm:ss}  {line}{Environment.NewLine}";
+        OperationOutput.AppendText(entry); outputLength += entry.Length;
+        if (outputLength > 400000)
         {
-            var removed = OperationOutput.Text.Length - 300000;
-            OperationOutput.Text = OperationOutput.Text[removed..];
+            var text = OperationOutput.Text; var removed = text.Length - 300000;
+            OperationOutput.Text = text[removed..]; outputLength = text.Length - removed;
             var retained = outputContexts.LastOrDefault(c => c.Offset <= removed).Directory ?? directory;
             var contexts = outputContexts.Where(c => c.Offset > removed).Select(c => (c.Offset - removed, c.Directory)).ToArray();
             outputContexts.Clear(); outputContexts.Add((0, retained)); outputContexts.AddRange(contexts);
@@ -954,13 +1233,10 @@ public partial class MainWindow : Window
             if ((RunningProject is not null || Projects.Any(p => p.Busy)) && MessageBox.Show(this, "Stop the active run and Git operations, then close?", "Work is running", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
             SaveWorkspace();
             ExitFocusMode();
-            try
-            {
-                Directory.CreateDirectory(store.DirectoryPath);
-                var temp = store.LayoutPath + ".tmp"; new XmlLayoutSerializer(Dock).Serialize(temp); File.Move(temp, store.LayoutPath, true);
-            }
-            catch (Exception ex) { Log("Layout save failed: " + ex.Message); }
-            closing = true; refreshTimer.Stop(); fileStatusTimer.Stop(); claudeTimer.Stop(); operations.Cancel(); foreach (var view in views.Values) view.Dispose(); terminal.Dispose(); _ = Dispatcher.BeginInvoke(Close);
+            SaveLayout();
+            closing = true; refreshTimer.Stop(); fileStatusTimer.Stop(); claudeTimer.Stop(); workspaceSaveTimer.Stop(); fetchTimer.Stop(); operations.Cancel(); foreach (var view in views.Values) view.Dispose();
+            foreach (var terminal in terminals.Values.Append(fallbackTerminal).OfType<TerminalControl>()) terminal.Dispose();
+            _ = Dispatcher.BeginInvoke(Close);
         }
         finally { checkingClose = false; }
     }
@@ -999,14 +1275,17 @@ public partial class MainWindow : Window
         TerminalSplitterRow.Height = new GridLength(visible ? 4 : 0);
         TerminalToggleButton.Background = visible ? Ui.Brush("#343044") : System.Windows.Media.Brushes.Transparent;
         state.TerminalVisible = visible;
+        if (visible) ShowTerminal(terminalProject);
     }
-    public void ToggleTerminal() { SetTerminalVisible(!TerminalVisible); if (TerminalVisible) terminal.FocusTerminal(); SaveWorkspace(); }
+    public void ToggleTerminal() { SetTerminalVisible(!TerminalVisible); if (TerminalVisible) visibleTerminal?.FocusTerminal(); SaveWorkspace(); }
     private void Terminal_Click(object sender, RoutedEventArgs e) => ToggleTerminal();
     private void HideTerminal_Click(object sender, RoutedEventArgs e) { SetTerminalVisible(false); SaveWorkspace(); }
-    private void Stop_Click(object sender, RoutedEventArgs e) => terminal.Stop();
-    private void ClearTerminal_Click(object sender, RoutedEventArgs e) { if (BottomTabs.SelectedIndex == 0) terminal.Clear(); else { OperationOutput.Clear(); outputContexts.Clear(); } }
+    private void Stop_Click(object sender, RoutedEventArgs e) => visibleTerminal?.Stop();
+    private void ClearTerminal_Click(object sender, RoutedEventArgs e) { if (BottomTabs.SelectedIndex == 0) visibleTerminal?.Clear(); else { OperationOutput.Clear(); outputContexts.Clear(); outputLength = 0; } }
     private void ProjectFilter_Changed(object sender, TextChangedEventArgs e) { if (loaded) Redraw(); }
     private void ProjectList_Changed(object sender, SelectionChangedEventArgs e) { if (!listing && ProjectList.SelectedItem is ListBoxItem { Tag: ProjectState p }) OpenProject(p); }
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential)] private struct FlashInfo { public uint Size; public IntPtr Window; public uint Flags; public uint Count; public uint Timeout; }
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool FlashWindowEx(ref FlashInfo info);
 }

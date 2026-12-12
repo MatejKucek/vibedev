@@ -45,6 +45,9 @@ public sealed class GitService
     public Task<CommandResult> PullAsync(string path, Action<string>? output = null, CancellationToken cancellation = default)
         => ExecuteAsync(path, ["pull"], output, cancellation);
 
+    public Task<CommandResult> FetchAsync(string path, Action<string>? output = null, CancellationToken cancellation = default)
+        => ExecuteAsync(path, ["fetch", "--quiet"], output, cancellation);
+
     public Task<CommandResult> PushAsync(string path, Action<string>? output = null, CancellationToken cancellation = default)
         => ExecuteAsync(path, ["push"], output, cancellation);
 
@@ -194,10 +197,19 @@ public sealed class GitService
         await gate.WaitAsync(cancellation);
         try
         {
-            string[][] commands = [["add", "--all"], ["commit", "-m", message], ["pull"], ["push"]];
+            string[][] commands = [["add", "--all"], ["diff", "--cached", "--quiet"], ["commit", "-m", message], ["pull"], ["push"]];
             var result = new CommandResult(0, "");
+            var nothingStaged = false;
             foreach (var args in commands)
             {
+                if (args[0] == "diff")
+                {
+                    var probe = await GitAsync(path, args, null, cancellation);
+                    if (probe.ExitCode is not (0 or 1)) { output?.Invoke($"git diff failed · exit {probe.ExitCode}"); return new(probe.ExitCode, $"git diff failed:{Environment.NewLine}{probe.Output}"); }
+                    nothingStaged = probe.ExitCode == 0;
+                    continue;
+                }
+                if (args[0] == "commit" && nothingStaged) { output?.Invoke("nothing to commit · syncing"); continue; }
                 output?.Invoke("git " + (args[0] == "add" ? "add --all" : args[0]));
                 result = await GitAsync(path, args, output, cancellation);
                 if (!result.Success)

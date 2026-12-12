@@ -101,6 +101,23 @@ public sealed class ClaudeSessionTests
     }
 
     [Fact]
+    public void MatchAllGivesTheSameResultAsMatch()
+    {
+        using var temp = new TempDirectory();
+        var app = Path.Combine(temp.Path, "app"); var local = Path.Combine(temp.Path, "local");
+        temp.File("app/.git/HEAD", "ref: refs/heads/main");
+        temp.File("app/.git/worktrees/feature/commondir", "../..");
+        temp.File("feature/.git", "gitdir: ../app/.git/worktrees/feature");
+        temp.File("app/nested/.git/HEAD", "ref: refs/heads/main");
+        ClaudeSession[] sessions = [Session(app), Session(Path.Combine(app, "src")), Session(Path.Combine(temp.Path, "feature", "src")), Session(Path.Combine(app, "nested")),
+            Session(Path.Combine(local, "sub")), Session(Path.Combine(temp.Path, "local-other"))];
+        var all = ClaudeProjectMatcher.MatchAll([app, local], sessions);
+        Assert.Equal(2, all.Count);
+        Assert.Equal(ClaudeProjectMatcher.Match(app, sessions), all[app]); Assert.Equal(ClaudeProjectMatcher.Match(local, sessions), all[local]);
+        Assert.Equal(3, all[app].Count); Assert.Single(all[local]);
+    }
+
+    [Fact]
     public async Task MatchingRecognizesAnActualGitWorktreeOutsideTheProjectFolder()
     {
         using var temp = new TempDirectory();

@@ -30,9 +30,9 @@ public sealed class WorkspaceStore(string directory)
     public WorkspaceState Load()
     {
         var file = System.IO.Path.Combine(DirectoryPath, "workspace.json");
-        return File.Exists(file)
-            ? JsonSerializer.Deserialize<WorkspaceState>(File.ReadAllText(file)) ?? new()
-            : new();
+        if (!File.Exists(file)) return new();
+        try { return JsonSerializer.Deserialize<WorkspaceState>(File.ReadAllText(file)) ?? new(); }
+        catch (JsonException) { File.Copy(file, file + ".bad", true); throw; }
     }
 
     public void Save(WorkspaceState state)

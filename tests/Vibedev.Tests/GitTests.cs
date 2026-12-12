@@ -43,6 +43,25 @@ public sealed class GitTests
         Assert.Equal(0, (await service.StatusAsync(second)).Changes);
     }
     [Fact]
+    public async Task CommitAllAndSyncOnCleanTreePushesUnpushedCommits()
+    {
+        using var temp = new TempDirectory(); var remote = System.IO.Path.Combine(temp.Path, "remote.git");
+        await Git(temp.Path, "init", "--bare", "--initial-branch=main", remote);
+        var first = System.IO.Path.Combine(temp.Path, "first");
+        await Git(temp.Path, "clone", remote, first); await Configure(first);
+        var service = new GitService();
+        await System.IO.File.WriteAllTextAsync(System.IO.Path.Combine(first, "a.txt"), "a");
+        Assert.True((await service.CommitAllAsync(first, "Initial")).Success); await Git(first, "push", "-u", "origin", "main");
+        await System.IO.File.WriteAllTextAsync(System.IO.Path.Combine(first, "b.txt"), "b");
+        Assert.True((await service.CommitAllAsync(first, "Unpushed")).Success);
+        var output = new List<string>();
+        var result = await service.CommitAllAndSyncAsync(first, "Nothing new", output.Add);
+        Assert.True(result.Success, result.Output);
+        Assert.Contains("nothing to commit · syncing", output);
+        var log = await ProcessRunner.RunAsync(new("git", ["log", "--format=%s"], remote));
+        Assert.Contains("Unpushed", log.Output); Assert.DoesNotContain("Nothing new", log.Output);
+    }
+    [Fact]
     public async Task CommitAllAndSyncStagesChangesPullsRemoteCommitsAndPushes()
     {
         using var temp = new TempDirectory(); var remote = System.IO.Path.Combine(temp.Path, "remote.git");
@@ -81,8 +100,12 @@ public sealed class GitTests
     public async Task CommitAllAndSyncStopsWhenCommitFails()
     {
         using var temp = new TempDirectory(); await Git(temp.Path, "init", "--initial-branch=main"); await Configure(temp.Path);
+        // A clean tree no longer fails (the commit is skipped), so reject the commit with a hook.
+        await System.IO.File.WriteAllTextAsync(System.IO.Path.Combine(temp.Path, "file.txt"), "change");
+        await Git(temp.Path, "config", "core.hooksPath", ".git/hooks"); // Configure points hooks elsewhere.
+        await System.IO.File.WriteAllTextAsync(System.IO.Path.Combine(temp.Path, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 1\n");
         var output = new List<string>();
-        var result = await new GitService().CommitAllAndSyncAsync(temp.Path, "Nothing to commit", output.Add);
+        var result = await new GitService().CommitAllAndSyncAsync(temp.Path, "Rejected by hook", output.Add);
         Assert.False(result.Success); Assert.Contains("git commit failed", result.Output);
         Assert.DoesNotContain("git pull", output); Assert.DoesNotContain("git push", output);
     }

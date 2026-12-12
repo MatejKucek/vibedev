@@ -68,7 +68,7 @@ internal static partial class Program
         window.BottomTabs.SelectedIndex = 1; window.UpdateLayout();
         Check(!PressF(window.OperationOutput).Handled, "F does not toggle focus mode from task output");
         window.BottomTabs.SelectedIndex = 0; window.UpdateLayout();
-        Check(!PressF(window.TerminalHost.Children.OfType<TerminalControl>().Single()).Handled, "F does not toggle focus mode from terminal input");
+        Check(!PressF(window.VisibleTerminal!).Handled, "F does not toggle focus mode from terminal input");
         view.ShowExplorer();
         PressF(view.ProjectTitle);
         Check(!PressF(editor.Editor.TextArea).Handled && window.FocusModeActive, "Typing F while focused keeps focus mode enabled");

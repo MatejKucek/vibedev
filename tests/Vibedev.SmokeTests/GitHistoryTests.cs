@@ -56,7 +56,9 @@ internal static partial class Program
         await view.GitView.RefreshAsync();
         Check(ReferenceEquals(tree.Items[0], latest) && latest.IsExpanded && initial.IsExpanded, "Refresh preserves expanded commits and loaded files");
         Check(message.Text == "Keep my draft" && latest.IsExpanded, "Refresh preserves the draft commit message and commit expansion");
-        Check(((TextBlock)latest.Header).Text.StartsWith(((GitCommit)latest.Tag).Date.LocalDateTime.ToString("MM.dd HH:mm")), "Commit rows start with an MM.dd HH:mm timestamp");
+        // CommitNode builds the label from Runs, so TextBlock.Text stays empty.
+        var latestText = string.Concat(((TextBlock)latest.Header).Inlines.OfType<System.Windows.Documents.Run>().Select(run => run.Text));
+        Check(latestText.StartsWith(((GitCommit)latest.Tag).Date.LocalDateTime.ToString("MM.dd HH:mm")), "Commit rows start with an MM.dd HH:mm timestamp");
         await Git("commit", "--allow-empty", "-m", "Latest empty commit"); await view.GitView.RefreshAsync();
         Check(tree.Items.Count == 3 && ((GitCommit)((TreeViewItem)tree.Items[0]).Tag).Subject == "Latest empty commit", "Refreshing history includes new commits");
         Check(ReferenceEquals(tree.Items[1], latest) && latest.IsExpanded, "New commits preserve expansion of older commits");

@@ -62,7 +62,9 @@ internal static partial class Program
     }
     private static async Task ExecuteAsync(MainWindow window, string root)
     {
-        var terminal = window.TerminalHost.Children.OfType<TerminalControl>().Single();
+        // With no active project the bottom tab shows the shared fallback terminal.
+        var terminal = window.VisibleTerminal!;
+        Check(window.TerminalHost.Children.OfType<TerminalControl>().Single() == terminal && window.TerminalLabel.Text == "PowerShell · shared", "Only the shared fallback terminal exists before a project is active");
         for (var i = 0; i < 200 && !terminal.IsReady; i++) await Task.Delay(100);
         Check(terminal.IsReady, "WebView2 and bundled xterm terminal initialize");
         Check(window.DashboardVisible && ((SolidColorBrush)window.DashboardToggleButton.Background).Color == Color.FromRgb(0x34, 0x30, 0x44), "Visible dashboard highlights its activity-rail button");
@@ -185,6 +187,18 @@ internal static partial class Program
         Check(linkResult == "true" && (await activated.Task.WaitAsync(TimeSpan.FromSeconds(5))).Line == 3, "xterm build-error links activate native file navigation");
         window.SetTerminalVisible(false); window.UpdateLayout(); Check(!window.TerminalVisible && window.TerminalRow.ActualHeight == 0, "Hiding terminal returns its height to the editor");
         window.SetTerminalVisible(true); window.UpdateLayout(); Check(window.TerminalVisible && window.TerminalRow.ActualHeight >= 100, "Showing terminal restores its saved height");
+        window.BottomTabs.SelectedIndex = 0;
+        window.OpenProject(window.Projects[1]); window.UpdateLayout();
+        var firstTerminal = window.TerminalOf(window.Projects[0]); var secondTerminal = window.TerminalOf(window.Projects[1]);
+        Check(firstTerminal is not null && secondTerminal is not null && firstTerminal != secondTerminal && firstTerminal != terminal && window.TerminalOf(window.Projects[2]) is null,
+            "Two opened projects get two distinct terminals; unopened projects get none");
+        Check(window.VisibleTerminal == secondTerminal && secondTerminal!.IsVisible && !firstTerminal!.IsVisible && window.TerminalLabel.Text.Contains(window.Projects[1].Entry.Name),
+            "Switching the active project shows its terminal and names it in the terminal label");
+        await WaitUntilAsync(() => secondTerminal.IsReady, "A project's terminal initializes when first shown");
+        firstDoc.IsActive = true; window.UpdateLayout();
+        Check(window.VisibleTerminal == firstTerminal && firstTerminal.IsVisible && !secondTerminal.IsVisible && window.TerminalLabel.Text.Contains(window.Projects[0].Entry.Name),
+            "Switching back shows the first project's terminal again");
+        await Task.Delay(500); await CaptureAsync(window, "review-terminal.png");
         window.OpenProject(window.Projects[1]);
         var projectDocuments = window.Documents().Where(d => d.Content is ProjectView).ToArray();
         window.SetDashboardVisible(false);
@@ -216,6 +230,9 @@ internal static partial class Program
         firstDoc.IsActive = true; await Task.Delay(250);
         Check(!Descendants<TextBlock>(window).Any(t => t.Text.StartsWith("System.Windows.", StringComparison.Ordinal)), "Tab headers render their titles, not element type names");
         await CaptureAsync(window, "editor.png");
+        var consoleOffset = editor.Editor.Text.IndexOf("Console", StringComparison.Ordinal);
+        editor.Editor.Select(consoleOffset, "Console".Length); editor.ShowSearch(); await Task.Delay(300);
+        await CaptureAsync(window, "review-find.png");
         firstView.ShowSearch();
         var consoleHits = await firstView.Search.FindForTestAsync("Console", ProjectSearchMode.Both);
         await Task.Delay(500);
@@ -381,19 +398,21 @@ internal static partial class Program
             preview.Content = new Image { Source = bitmap, Stretch = Stretch.Fill };
         }
         // Capture the WebView surface separately; native composition surfaces are not in RenderTargetBitmap.
-        var terminal = window.TerminalHost.Children.OfType<TerminalControl>().FirstOrDefault();
-        if (terminal is not null && window.BottomTabs.SelectedIndex == 0)
+        var terminal = window.VisibleTerminal;
+        Image? terminalImage = null;
+        if (terminal is { IsReady: true } && window.BottomTabs.SelectedIndex == 0)
         {
             using var memory = new MemoryStream(); await terminal.CaptureAsync(memory); memory.Position = 0;
             var bitmap = new BitmapImage(); bitmap.BeginInit(); bitmap.CacheOption = BitmapCacheOption.OnLoad; bitmap.StreamSource = memory; bitmap.EndInit();
-            window.TerminalHost.Children.Clear(); window.TerminalHost.Children.Add(new Image { Source = bitmap, Stretch = Stretch.Fill });
+            // Overlay the snapshot so every terminal keeps its place and visibility in the host.
+            terminalImage = new Image { Source = bitmap, Stretch = Stretch.Fill }; window.TerminalHost.Children.Add(terminalImage);
         }
         window.UpdateLayout();
         var content = (FrameworkElement)window.Content;
         var render = new RenderTargetBitmap((int)content.ActualWidth, (int)content.ActualHeight, 96, 96, PixelFormats.Pbgra32); render.Render(content);
         var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(render));
         using (var file = File.Create(Path.Combine(OutputDirectory, name))) encoder.Save(file);
-        if (terminal is not null) { window.TerminalHost.Children.Clear(); window.TerminalHost.Children.Add(terminal); }
+        if (terminalImage is not null) window.TerminalHost.Children.Remove(terminalImage);
         foreach (var (preview, original) in previewContents) preview.Content = original;
     }
 }
