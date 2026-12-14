@@ -77,6 +77,17 @@ internal static partial class Program
         launches.SelectedIndex = 1; launches.IsDropDownOpen = false;
         Check(view.SelectedLaunch?.Name == "Another launch configuration", "Launch selection updates the configuration used by Run");
 
+        Check(view.DeployButton.Visibility == Visibility.Collapsed && view.PhoneTarget is null, "Deploy to phone is hidden for a project without a MonoGame Android project");
+        var androidPath = Path.Combine(projectPath, "src", "Game.Android"); Directory.CreateDirectory(androidPath);
+        await File.WriteAllTextAsync(Path.Combine(androidPath, "AndroidManifest.xml"), "<manifest />");
+        await File.WriteAllTextAsync(Path.Combine(androidPath, "Game.Android.csproj"), """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0-android</TargetFramework></PropertyGroup><ItemGroup><PackageReference Include="MonoGame.Framework.Android" Version="3.8.*" /></ItemGroup></Project>""");
+        await WaitUntilAsync(() => view.DeployButton.Visibility == Visibility.Visible, "Deploy to phone appears once a MonoGame Android project with a manifest exists");
+        window.UpdateLayout();
+        var runButton = Descendants<Button>(view).Single(b => b.Content?.ToString() == "▶ Run");
+        Check(view.DeployButton.IsEnabled && view.PhoneTarget?.TargetFramework == "net10.0-android"
+            && view.DeployButton.TranslatePoint(new Point(), runButton).X >= runButton.ActualWidth, "Deploy to phone sits right of Run and targets the Android framework");
+        await CaptureAsync(window, "deploy-to-phone.png");
+
         var other = window.Documents().Select(d => (ProjectView)d.Content).Single(p => p != view);
         var backgroundPath = Path.Combine(projectPath, "background.txt");
         await File.WriteAllTextAsync(backgroundPath, "old");

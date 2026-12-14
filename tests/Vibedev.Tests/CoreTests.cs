@@ -147,6 +147,23 @@ public sealed class LaunchTests
         var plan = LaunchService.Resolve(temp.Path, LaunchService.Read(temp.Path)[0]);
         Assert.Equal("dotnet", plan.Command.FileName); Assert.Equal("run", plan.Command.Arguments[0]); Assert.Contains("--launch-profile", plan.Command.Arguments); Assert.Equal("--test", plan.Command.Arguments[^1]);
     }
+    [Fact]
+    public void PhoneDeployFindsOnlyConfiguredMonoGameAndroidProjects()
+    {
+        using var temp = new TempDirectory();
+        const string android = """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0-android</TargetFramework></PropertyGroup><ItemGroup><PackageReference Include="MonoGame.Framework.Android" Version="3.8.*" /></ItemGroup></Project>""";
+        temp.File("src/Game.Android/Game.Android.csproj", android);
+        temp.File("src/Game.Android/AndroidManifest.xml", "<manifest />");
+        temp.File("src/NoManifest/NoManifest.csproj", android);
+        temp.File("src/Desktop/Desktop.csproj", """<Project><PropertyGroup><TargetFramework>net10.0-windows</TargetFramework></PropertyGroup><ItemGroup><PackageReference Include="MonoGame.Framework.WindowsDX" Version="3.8.*" /></ItemGroup></Project>""");
+        temp.File("src/Game.Android/bin/Copy/Copy.csproj", android);
+        temp.File("src/Game.Android/bin/Copy/AndroidManifest.xml", "<manifest />");
+        var target = Assert.Single(PhoneDeployService.Find(temp.Path));
+        Assert.Equal("Game.Android", target.Name); Assert.Equal("net10.0-android", target.TargetFramework);
+        var plan = PhoneDeployService.Plan(target);
+        Assert.Equal("dotnet", plan.Command.FileName); Assert.Equal(["build", target.ProjectPath, "-t:Run", "-f", "net10.0-android"], plan.Command.Arguments.Take(5));
+        Assert.Empty(PhoneDeployService.Find(Path.Combine(temp.Path, "src", "Desktop")));
+    }
     [Theory]
     [InlineData("node", "launch", "app.js")]
     [InlineData("coreclr", "attach", "app.dll")]

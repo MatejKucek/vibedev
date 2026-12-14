@@ -922,18 +922,29 @@ public partial class MainWindow : Window
     {
         if (RunningProject is not null) { SetStatus("Stop the active project first."); return; }
         if (view.SelectedLaunch is not { } config) { SetStatus("Add a .NET launch configuration to .vscode/launch.json."); return; }
+        await RunInProjectTerminalAsync(view, config.Name, () => LaunchService.Resolve(view.Project.Entry.Path, config), "Run");
+    }
+    /// <summary>Builds the MonoGame Android project, installs it on the connected phone and starts it.</summary>
+    public async void DeployToPhone(ProjectView view)
+    {
+        if (RunningProject is not null) { SetStatus("Stop the active project first."); return; }
+        if (view.PhoneTarget is not { } target) { SetStatus("No MonoGame Android project found."); return; }
+        await RunInProjectTerminalAsync(view, "deploy " + target.Name + " to phone", () => PhoneDeployService.Plan(target), "Deploy");
+    }
+    private async Task RunInProjectTerminalAsync(ProjectView view, string label, Func<LaunchPlan> resolve, string action)
+    {
         RunningProject = view.Project; Redraw();
         try
         {
             foreach (var panel in views.Values.Where(panel => panel.Project == view.Project).ToArray())
                 if (!await panel.SaveAllAsync()) return;
-            var plan = LaunchService.Resolve(view.Project.Entry.Path, config);
+            var plan = resolve();
             if (RevealTerminal(view.Project) is not { } terminal) return;
-            SetStatus($"Running {view.Project.Entry.Name} / {config.Name}");
-            await terminal.RunAsync(view.Project.Entry.Name + " / " + config.Name, plan);
-            SetStatus("Run finished · " + view.Project.Entry.Name);
+            SetStatus($"{(action == "Run" ? "Running" : "Deploying")} {view.Project.Entry.Name} / {label}");
+            await terminal.RunAsync(view.Project.Entry.Name + " / " + label, plan);
+            SetStatus(action + " finished · " + view.Project.Entry.Name);
         }
-        catch (Exception ex) { Log("[run] " + ex.Message); Ui.Error(ex.Message, this); }
+        catch (Exception ex) { Log($"[{action.ToLowerInvariant()}] " + ex.Message); Ui.Error(ex.Message, this); }
         finally { RunningProject = null; if (!closing) Redraw(); }
     }
     public void OnEditorChanged(ProjectView view)

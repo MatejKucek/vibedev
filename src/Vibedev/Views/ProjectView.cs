@@ -30,6 +30,9 @@ public sealed class ProjectView : UserControl, IDisposable
     private readonly Dictionary<string, string> refreshWarnings = new(StringComparer.OrdinalIgnoreCase);
     private readonly ComboBox launches = new() { MinWidth = 60, MaxWidth = 360, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new(0, 0, 6, 0), DisplayMemberPath = "Name", ToolTip = ".vscode/launch.json", Tag = "No launch configurations" };
     private readonly Button run;
+    private readonly Button deploy;
+    internal Button DeployButton => deploy;
+    public PhoneDeployTarget? PhoneTarget { get; private set; }
     private readonly TextBlock placeholder = Ui.Text("Open a file to start editing\n\nF   Quick open a file\nCtrl+P   Find a file in the sidebar\nCtrl+Shift+F   Search this project", 13, "#9898A6");
     public ProjectState Project { get; }
     public IEnumerable<EditorTab> Editors => tabs.Items.OfType<EditorTab>();
@@ -77,6 +80,7 @@ public sealed class ProjectView : UserControl, IDisposable
         tools.Children.Add(launches);
         var actions = new StackPanel { Orientation = Orientation.Horizontal }; Grid.SetColumn(actions, 1); tools.Children.Add(actions);
         run = Ui.Button("▶ Run", () => main.RunProject(this), true); actions.Children.Add(run);
+        deploy = Ui.Button("📱 Deploy", () => main.DeployToPhone(this)); deploy.Visibility = Visibility.Collapsed; actions.Children.Add(deploy);
         var reloadLaunches = Ui.Button("↻", LoadLaunches); reloadLaunches.ToolTip = "Reload .vscode/launch.json";
         actions.Children.Add(reloadLaunches);
         var panelMenu = new ContextMenu { Style = (Style)main.FindResource("ProjectContextMenu") };
@@ -145,11 +149,21 @@ public sealed class ProjectView : UserControl, IDisposable
         }
         catch (Exception ex) { launches.ItemsSource = null; main.Log($"[{Project.Entry.Name}] launch.json: {ex.Message}"); }
         launches.IsEnabled = launches.Items.Count > 0;
-        launches.ToolTip = launches.Items.Count == 0 ? "No configurations. Add .vscode/launch.json, then refresh." : ".vscode/launch.json"; RefreshState();
+        launches.ToolTip = launches.Items.Count == 0 ? "No configurations. Add .vscode/launch.json, then refresh." : ".vscode/launch.json";
+        LoadPhoneTarget(); RefreshState();
+    }
+    private void LoadPhoneTarget()
+    {
+        PhoneTarget = PhoneDeployService.Find(Project.Entry.Path).FirstOrDefault();
+        deploy.Visibility = PhoneTarget is null ? Visibility.Collapsed : Visibility.Visible;
+        deploy.IsEnabled = PhoneTarget is not null && main.RunningProject is null;
+        if (PhoneTarget is { } target)
+            deploy.ToolTip = $"Save files, build {target.Name} ({target.TargetFramework}), install it on the connected Android phone and start it\n{Path.GetRelativePath(Project.Entry.Path, target.ProjectPath)}\nNeeds USB debugging on and the phone listed by adb devices";
     }
     public void RefreshState()
     {
         run.IsEnabled = launches.Items.Count > 0 && main.RunningProject is null;
+        deploy.IsEnabled = PhoneTarget is not null && main.RunningProject is null;
         tasksPanel.SetRunAvailable(main.RunningProject != Project);
         gitView.RefreshStatus();
         if (navigation.SelectedIndex == GitTab) _ = gitView.RefreshAsync();
@@ -235,6 +249,7 @@ public sealed class ProjectView : UserControl, IDisposable
         if (changes.Count == 0 || changes.Values.Any(kind => kind != 2)) ProjectSearch.InvalidateFiles(Project.Entry.Path);
         ReloadTree();
         if (changes.Keys.Any(path => Path.GetFileName(path).Equals("launch.json", StringComparison.OrdinalIgnoreCase))) LoadLaunches();
+        else if (changes.Count == 0 || changes.Keys.Any(path => path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(path).Equals("AndroidManifest.xml", StringComparison.OrdinalIgnoreCase))) LoadPhoneTarget();
         IOException? retry = null;
         foreach (var editor in Editors.ToArray())
         {
